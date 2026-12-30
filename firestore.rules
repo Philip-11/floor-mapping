@@ -26,6 +26,10 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
@@ -36,6 +40,78 @@ service cloud.firestore {
 
     function isBoundedString(val, maxLen) {
       return val is string && val.size() <= maxLen;
+    }
+
+    function isValidSharedFloorMeta(data) {
+      return data.workspaceId is string
+        && data.workspaceId == 'shared'
+        && data.createdBy is string
+        && data.createdBy.size() >= 1
+        && data.createdBy.size() <= 128
+        && data.createdBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedBy is string
+        && data.updatedBy == request.auth.uid
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 128
+        && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 64
+        && data.offsetRow is int
+        && data.offsetRow >= -200
+        && data.offsetRow <= 200
+        && data.offsetCol is int
+        && data.offsetCol >= -200
+        && data.offsetCol <= 200
+        && data.rowCount is int
+        && data.rowCount >= 0
+        && data.rowCount <= 500
+        && data.colCount is int
+        && data.colCount >= 0
+        && data.colCount <= 500
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSharedWorkstationEdit(data, floorId) {
+      return data.workspaceId is string
+        && data.workspaceId == 'shared'
+        && data.floorId is string
+        && data.floorId == floorId
+        && data.floorId.size() <= 64
+        && data.floorId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.updatedBy is string
+        && data.updatedBy == request.auth.uid
+        && data.updatedBy.size() >= 1
+        && data.updatedBy.size() <= 128
+        && data.updatedBy.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.row is int
+        && data.row >= 0
+        && data.row <= 500
+        && data.col is int
+        && data.col >= 0
+        && data.col <= 500
+        && isBoundedString(data.portNumber, 64)
+        && isBoundedString(data.pcName, 80)
+        && data.stationType is string
+        && data.stationType in ['agent', 'support', 'printer', 'boardroom', 'network', 'other']
+        && data.customColor is string
+        && data.customColor.size() <= 7
+        && data.customColor.matches('^(#[0-9a-fA-F]{6})?$')
+        && isBoundedString(data.zone, 80)
+        && isBoundedString(data.notes, 500)
+        && isBoundedString(data.cpuSerial, 80)
+        && isBoundedString(data.cpuTag, 80)
+        && isBoundedString(data.monitor1Serial, 80)
+        && isBoundedString(data.monitor1Tag, 80)
+        && isBoundedString(data.monitor2Serial, 80)
+        && isBoundedString(data.monitor2Tag, 80)
+        && isBoundedString(data.headsetSerial, 80)
+        && isBoundedString(data.headsetTag, 80)
+        && isBoundedString(data.mouseSerial, 80)
+        && isBoundedString(data.mouseTag, 80)
+        && isBoundedString(data.keyboardSerial, 80)
+        && isBoundedString(data.keyboardTag, 80)
+        && data.updatedAt is timestamp;
     }
 
     function isValidFloorMeta(data, userId) {
@@ -100,6 +176,107 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Shared team workspace: all verified signed-in users collaborate on one shared floor plan workspace
+    match /workspaces/shared/floors/{floorId} {
+      allow get: if isValidFloorId(floorId)
+        && isVerifiedUser()
+        && existing().workspaceId == 'shared';
+      allow list: if isVerifiedUser() && resource.data.workspaceId == 'shared';
+
+      allow create: if isVerifiedUser()
+        && isValidFloorId(floorId)
+        && isValidSharedFloorMeta(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().keys().hasAll(['workspaceId', 'createdBy', 'updatedBy', 'name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt'])
+        && incoming().keys().hasOnly(['workspaceId', 'createdBy', 'updatedBy', 'name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidSharedFloorMeta(incoming())
+        && isVerifiedUser()
+        && isValidFloorId(floorId)
+        && existing().workspaceId == 'shared'
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().createdBy == existing().createdBy
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['updatedBy', 'name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt']);
+
+      allow delete: if isVerifiedUser()
+        && isValidFloorId(floorId)
+        && existing().workspaceId == 'shared';
+
+      match /edits/{cellKey} {
+        allow get: if isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && isVerifiedUser()
+          && existing().workspaceId == 'shared'
+          && get(/databases/$(database)/documents/workspaces/shared/floors/$(floorId)).data.workspaceId == 'shared';
+
+        allow list: if isVerifiedUser()
+          && resource.data.workspaceId == 'shared'
+          && get(/databases/$(database)/documents/workspaces/shared/floors/$(floorId)).data.workspaceId == 'shared';
+
+        allow create: if isVerifiedUser()
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && isValidSharedWorkstationEdit(incoming(), floorId)
+          && incoming().keys().hasAll([
+            'workspaceId', 'floorId', 'updatedBy', 'row', 'col',
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'workspaceId', 'floorId', 'updatedBy', 'row', 'col',
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ])
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/workspaces/shared/floors/$(floorId))
+          && get(/databases/$(database)/documents/workspaces/shared/floors/$(floorId)).data.workspaceId == 'shared';
+
+        allow update: if isValidSharedWorkstationEdit(incoming(), floorId)
+          && isVerifiedUser()
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && existing().workspaceId == 'shared'
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().floorId == existing().floorId
+          && incoming().row == existing().row
+          && incoming().col == existing().col
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/workspaces/shared/floors/$(floorId)).data.workspaceId == 'shared'
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'updatedBy',
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedUser()
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && existing().workspaceId == 'shared'
+          && get(/databases/$(database)/documents/workspaces/shared/floors/$(floorId)).data.workspaceId == 'shared';
+      }
+    }
+
+    // Legacy per-user floors (preserved for seamless migration into shared workspace)
     match /users/{userId}/floors/{floorId} {
       allow get: if isValidId(userId) && isValidFloorId(floorId) && isOwner(userId);
       allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;

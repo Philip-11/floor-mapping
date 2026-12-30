@@ -5,12 +5,14 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   type AlignmentOffset,
@@ -24,48 +26,15 @@ import {
 } from '../types/floorplan';
 import { auth, db, firebaseStartupError, handleFirestoreError, OperationType } from './firebase';
 
-const DELETED_BUNDLED_KEY_PREFIX = 'floorgrid_it_deleted_floors_v1_';
+export const SHARED_WORKSPACE_ID = 'shared';
+const SHARED_FLOORS_PATH = `workspaces/${SHARED_WORKSPACE_ID}/floors`;
 
-export function getDeletedBundledFloors(userId: string): string[] {
-  try {
-    const raw = localStorage.getItem(`${DELETED_BUNDLED_KEY_PREFIX}${userId}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string') : [];
-  } catch {
-    return [];
-  }
+function sharedFloorPath(floorId: string): string {
+  return `${SHARED_FLOORS_PATH}/${sanitizeId(floorId, VALIDATION_LIMITS.floorIdMaxLength)}`;
 }
 
-export function markDeletedBundledFloor(userId: string, floorId: string): void {
-  const existing = getDeletedBundledFloors(userId);
-  if (!existing.includes(floorId)) {
-    try {
-      localStorage.setItem(
-        `${DELETED_BUNDLED_KEY_PREFIX}${userId}`,
-        JSON.stringify([...existing, floorId])
-      );
-    } catch {
-      // Ignore storage quota errors
-    }
-  }
-}
-
-export function unmarkDeletedBundledFloor(userId: string, floorId: string): void {
-  const next = getDeletedBundledFloors(userId).filter((id) => id !== floorId);
-  try {
-    localStorage.setItem(`${DELETED_BUNDLED_KEY_PREFIX}${userId}`, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors
-  }
-}
-
-export function clearDeletedBundledFloors(userId: string): void {
-  try {
-    localStorage.removeItem(`${DELETED_BUNDLED_KEY_PREFIX}${userId}`);
-  } catch {
-    // Ignore storage quota errors
-  }
+function sharedFloorEditsPath(floorId: string): string {
+  return `${sharedFloorPath(floorId)}/edits`;
 }
 
 // --- Firestore helpers & strict payload builders (synced with firebase-blueprint.json) ---
@@ -88,14 +57,15 @@ function clampInt(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, rounded));
 }
 
-function buildEditPayload(
+function buildSharedEditPayload(
   userId: string,
   floorId: string,
   edit: WorkstationEditRecord
 ) {
   return {
-    ownerId: userId,
+    workspaceId: SHARED_WORKSPACE_ID,
     floorId: sanitizeId(floorId, VALIDATION_LIMITS.floorIdMaxLength),
+    updatedBy: userId,
     row: clampInt(edit.row, 0, VALIDATION_LIMITS.gridMaxDim),
     col: clampInt(edit.col, 0, VALIDATION_LIMITS.gridMaxDim),
     portNumber: clampString(edit.portNumber, VALIDATION_LIMITS.portNumberMaxLength),
@@ -158,49 +128,113 @@ export interface CloudFloorMeta {
   colCount: number;
 }
 
-// --- Firestore CRUD Operations (explicit error throwing, zero silent fallbacks) ---
+function docToFloorMeta(id: string, d: Record<string, unknown>): CloudFloorMeta {
+  return {
+    id,
+    name: String(d.name ?? id),
+    offset: {
+      dr: Number(d.offsetRow ?? 0),
+      dc: Number(d.offsetCol ?? 0),
+    },
+    rowCount: Number(d.rowCount ?? 0),
+    colCount: Number(d.colCount ?? 0),
+  };
+}
 
-export async function listCloudFloors(userId: string): Promise<CloudFloorMeta[]> {
+// --- Real-time Shared Workspace Listeners (onSnapshot) ---
+
+export function subscribeSharedFloors(
+  onData: (floors: CloudFloorMeta[]) => void,
+  onError: (error: unknown) => void
+): Unsubscribe {
   const { firestore } = requireDbAndUser();
-  const path = `users/${userId}/floors`;
+  const q = query(
+    collection(firestore, SHARED_FLOORS_PATH),
+    where('workspaceId', '==', SHARED_WORKSPACE_ID),
+    limit(100)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const floors: CloudFloorMeta[] = [];
+      snap.forEach((docSnap) => {
+        floors.push(docToFloorMeta(docSnap.id, docSnap.data()));
+      });
+      floors.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+      onData(floors);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, SHARED_FLOORS_PATH);
+      } catch (wrapped) {
+        onError(wrapped);
+      }
+    }
+  );
+}
+
+export function subscribeSharedFloorEdits(
+  floorId: string,
+  onData: (edits: Record<string, WorkstationEditRecord>) => void,
+  onError: (error: unknown) => void
+): Unsubscribe {
+  const { firestore } = requireDbAndUser();
+  const editsPath = sharedFloorEditsPath(floorId);
+  const q = query(
+    collection(firestore, editsPath),
+    where('workspaceId', '==', SHARED_WORKSPACE_ID),
+    limit(1000)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const edits: Record<string, WorkstationEditRecord> = {};
+      snap.forEach((docSnap) => {
+        edits[docSnap.id] = docToEditRecord(docSnap.data());
+      });
+      onData(edits);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, editsPath);
+      } catch (wrapped) {
+        onError(wrapped);
+      }
+    }
+  );
+}
+
+// --- Shared Workspace One-Time Read & Write Operations ---
+
+export async function listSharedFloors(): Promise<CloudFloorMeta[]> {
+  const { firestore } = requireDbAndUser();
   try {
     const q = query(
-      collection(firestore, path),
-      where('ownerId', '==', userId),
+      collection(firestore, SHARED_FLOORS_PATH),
+      where('workspaceId', '==', SHARED_WORKSPACE_ID),
       limit(100)
     );
     const snap = await getDocs(q);
     const floors: CloudFloorMeta[] = [];
     snap.forEach((docSnap) => {
-      const d = docSnap.data();
-      floors.push({
-        id: docSnap.id,
-        name: String(d.name ?? docSnap.id),
-        offset: {
-          dr: Number(d.offsetRow ?? 0),
-          dc: Number(d.offsetCol ?? 0),
-        },
-        rowCount: Number(d.rowCount ?? 0),
-        colCount: Number(d.colCount ?? 0),
-      });
+      floors.push(docToFloorMeta(docSnap.id, docSnap.data()));
     });
+    floors.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     return floors;
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    handleFirestoreError(error, OperationType.LIST, SHARED_FLOORS_PATH);
   }
 }
 
-export async function fetchCloudFloorEdits(
-  userId: string,
+export async function fetchSharedFloorEdits(
   floorId: string
 ): Promise<Record<string, WorkstationEditRecord>> {
   const { firestore } = requireDbAndUser();
-  const safeFloorId = sanitizeId(floorId, VALIDATION_LIMITS.floorIdMaxLength);
-  const path = `users/${userId}/floors/${safeFloorId}/edits`;
+  const editsPath = sharedFloorEditsPath(floorId);
   try {
     const q = query(
-      collection(firestore, path),
-      where('ownerId', '==', userId),
+      collection(firestore, editsPath),
+      where('workspaceId', '==', SHARED_WORKSPACE_ID),
       limit(1000)
     );
     const snap = await getDocs(q);
@@ -210,7 +244,7 @@ export async function fetchCloudFloorEdits(
     });
     return edits;
   } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, path);
+    handleFirestoreError(error, OperationType.LIST, editsPath);
   }
 }
 
@@ -223,8 +257,7 @@ export async function upsertCloudFloorMeta(params: {
 }): Promise<void> {
   const { firestore, user } = requireDbAndUser();
 
-  const safeFloorId = sanitizeId(params.floorId, VALIDATION_LIMITS.floorIdMaxLength);
-  const path = `users/${user.uid}/floors/${safeFloorId}`;
+  const path = sharedFloorPath(params.floorId);
   const ref = doc(firestore, path);
   const safeName = clampString(params.name, VALIDATION_LIMITS.floorNameMaxLength) || 'Floor';
   const offsetRow = clampInt(params.offset.dr, VALIDATION_LIMITS.offsetMin, VALIDATION_LIMITS.offsetMax);
@@ -236,6 +269,7 @@ export async function upsertCloudFloorMeta(params: {
     const snap = await getDoc(ref);
     if (snap.exists()) {
       await updateDoc(ref, {
+        updatedBy: user.uid,
         name: safeName,
         offsetRow,
         offsetCol,
@@ -245,7 +279,9 @@ export async function upsertCloudFloorMeta(params: {
       });
     } else {
       await setDoc(ref, {
-        ownerId: user.uid,
+        workspaceId: SHARED_WORKSPACE_ID,
+        createdBy: user.uid,
+        updatedBy: user.uid,
         name: safeName,
         offsetRow,
         offsetCol,
@@ -270,7 +306,7 @@ export async function saveCloudWorkstationEdit(params: {
 }): Promise<void> {
   const { firestore, user } = requireDbAndUser();
 
-  // Ensure parent floor doc exists (Master Gate requirement)
+  // Ensure parent shared floor doc exists (Master Gate requirement)
   await upsertCloudFloorMeta({
     floorId: params.floorId,
     name: params.floorName,
@@ -281,14 +317,14 @@ export async function saveCloudWorkstationEdit(params: {
 
   const safeFloorId = sanitizeId(params.floorId, VALIDATION_LIMITS.floorIdMaxLength);
   const safeCellKey = sanitizeId(params.cellKey, VALIDATION_LIMITS.idMaxLength);
-  const path = `users/${user.uid}/floors/${safeFloorId}/edits/${safeCellKey}`;
+  const path = `${sharedFloorEditsPath(safeFloorId)}/${safeCellKey}`;
   const ref = doc(firestore, path);
-  const payload = buildEditPayload(user.uid, safeFloorId, params.edit);
+  const payload = buildSharedEditPayload(user.uid, safeFloorId, params.edit);
 
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
-      const { ownerId: _o, floorId: _f, row: _r, col: _c, ...mutableFields } = payload;
+      const { workspaceId: _w, floorId: _f, row: _r, col: _c, ...mutableFields } = payload;
       await updateDoc(ref, mutableFields);
     } else {
       await setDoc(ref, payload);
@@ -317,6 +353,7 @@ export async function saveCloudBulkEdits(params: {
   });
 
   const safeFloorId = sanitizeId(params.floorId, VALIDATION_LIMITS.floorIdMaxLength);
+  const editsPath = sharedFloorEditsPath(safeFloorId);
   const entries = Object.entries(params.updates);
   if (entries.length === 0) return;
 
@@ -327,30 +364,22 @@ export async function saveCloudBulkEdits(params: {
       const chunk = entries.slice(i, i + CHUNK_SIZE);
       for (const [cellKey, edit] of chunk) {
         const safeCellKey = sanitizeId(cellKey, VALIDATION_LIMITS.idMaxLength);
-        const ref = doc(
-          firestore,
-          `users/${user.uid}/floors/${safeFloorId}/edits/${safeCellKey}`
-        );
-        const payload = buildEditPayload(user.uid, safeFloorId, edit);
+        const ref = doc(firestore, `${editsPath}/${safeCellKey}`);
+        const payload = buildSharedEditPayload(user.uid, safeFloorId, edit);
         batch.set(ref, payload);
       }
       await batch.commit();
     }
   } catch (error) {
-    handleFirestoreError(
-      error,
-      OperationType.WRITE,
-      `users/${user.uid}/floors/${safeFloorId}/edits`
-    );
+    handleFirestoreError(error, OperationType.WRITE, editsPath);
   }
 }
 
 export async function deleteCloudFloor(floorId: string): Promise<void> {
-  const { firestore, user } = requireDbAndUser();
+  const { firestore } = requireDbAndUser();
 
-  const safeFloorId = sanitizeId(floorId, VALIDATION_LIMITS.floorIdMaxLength);
-  const floorPath = `users/${user.uid}/floors/${safeFloorId}`;
-  const editsPath = `${floorPath}/edits`;
+  const floorPath = sharedFloorPath(floorId);
+  const editsPath = sharedFloorEditsPath(floorId);
   const floorRef = doc(firestore, floorPath);
 
   try {
@@ -363,7 +392,7 @@ export async function deleteCloudFloor(floorId: string): Promise<void> {
     while (true) {
       const q = query(
         collection(firestore, editsPath),
-        where('ownerId', '==', user.uid),
+        where('workspaceId', '==', SHARED_WORKSPACE_ID),
         limit(400)
       );
       const snap = await getDocs(q);
@@ -380,5 +409,54 @@ export async function deleteCloudFloor(floorId: string): Promise<void> {
     await deleteDoc(floorRef);
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, floorPath);
+  }
+}
+
+/**
+ * One-time helper: when the shared workspace is genuinely empty, copy any floors
+ * previously saved under the current user's legacy users/{uid}/floors path into
+ * workspaces/shared/floors so prior uploaded workbooks immediately become shared.
+ */
+export async function migrateLegacyUserFloorsToShared(userId: string): Promise<number> {
+  const { firestore } = requireDbAndUser();
+  const legacyFloorsPath = `users/${userId}/floors`;
+  try {
+    const legacyQ = query(
+      collection(firestore, legacyFloorsPath),
+      where('ownerId', '==', userId),
+      limit(100)
+    );
+    const legacySnap = await getDocs(legacyQ);
+    if (legacySnap.empty) return 0;
+
+    let migratedCount = 0;
+    for (const floorDoc of legacySnap.docs) {
+      const meta = docToFloorMeta(floorDoc.id, floorDoc.data());
+      const legacyEditsPath = `${legacyFloorsPath}/${floorDoc.id}/edits`;
+      const editsQ = query(
+        collection(firestore, legacyEditsPath),
+        where('ownerId', '==', userId),
+        limit(1000)
+      );
+      const editsSnap = await getDocs(editsQ);
+      const updates: Record<string, WorkstationEditRecord> = {};
+      editsSnap.forEach((editDoc) => {
+        updates[editDoc.id] = docToEditRecord(editDoc.data());
+      });
+
+      await saveCloudBulkEdits({
+        floorId: meta.id,
+        floorName: meta.name,
+        offset: meta.offset,
+        rowCount: meta.rowCount,
+        colCount: meta.colCount,
+        updates,
+      });
+      migratedCount++;
+    }
+    return migratedCount;
+  } catch {
+    // Non-fatal: if legacy docs don't exist or aren't readable, fall through to default floors
+    return 0;
   }
 }

@@ -46,15 +46,14 @@ import {
   type ParsedCloudError,
 } from './services/firebase';
 import {
-  clearDeletedBundledFloors,
+  type CloudFloorMeta,
   deleteCloudFloor,
-  fetchCloudFloorEdits,
-  getDeletedBundledFloors,
-  listCloudFloors,
-  markDeletedBundledFloor,
+  fetchSharedFloorEdits,
+  migrateLegacyUserFloorsToShared,
   saveCloudBulkEdits,
   saveCloudWorkstationEdit,
-  unmarkDeletedBundledFloor,
+  subscribeSharedFloorEdits,
+  subscribeSharedFloors,
   upsertCloudFloorMeta,
 } from './services/floorplanRepository';
 
@@ -86,6 +85,13 @@ export default function App() {
   const [floors, setFloors] = useState<FloorPlan[]>([]);
   const [activeFloorId, setActiveFloorId] = useState<string>('');
   const [loadingFloors, setLoadingFloors] = useState(false);
+  const [cloudMetas, setCloudMetas] = useState<CloudFloorMeta[]>([]);
+  const [cloudEditsByFloor, setCloudEditsByFloor] = useState<
+    Record<string, Record<string, WorkstationEditRecord>>
+  >({});
+  const [defaultBlueprints, setDefaultBlueprints] = useState<Record<string, FloorPlan>>({});
+  const [isShowingDefaults, setIsShowingDefaults] = useState(false);
+  const [syncRetryNonce, setSyncRetryNonce] = useState(0);
 
   // Auth & cloud sync state
   const [user, setUser] = useState<User | null>(null);
@@ -120,12 +126,28 @@ export default function App() {
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const legacyMigrationCheckedRef = useRef<string | null>(null);
+  const fetchedEditsIdsRef = useRef<Set<string>>(new Set());
+  const defaultBlueprintsLoadedRef = useRef(false);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
+
+  // Load bundled CSV templates once in memory so we can display them if shared workspace is genuinely empty
+  const ensureDefaultBlueprints = useCallback(async (): Promise<Record<string, FloorPlan>> => {
+    if (defaultBlueprintsLoadedRef.current && Object.keys(defaultBlueprints).length > 0) {
+      return defaultBlueprints;
+    }
+    const loaded = await Promise.all(BUNDLED_FLOORS.map((cfg) => loadBundledFloor(cfg)));
+    const map: Record<string, FloorPlan> = {};
+    for (const fp of loaded) map[fp.id] = fp;
+    defaultBlueprintsLoadedRef.current = true;
+    setDefaultBlueprints(map);
+    return map;
+  }, [defaultBlueprints]);
 
   // Test Firestore connectivity once on boot
   useEffect(() => {
@@ -137,89 +159,7 @@ export default function App() {
     });
   }, []);
 
-  // Load floors & workstation cells strictly from Cloud Firestore after auth succeeds
-  const loadFloorsForUser = useCallback(async (uid: string, emailVerified: boolean) => {
-    setLoadingFloors(true);
-    setSyncLabel('Syncing with Firestore...');
-
-    if (!emailVerified) {
-      setCloudError({
-        kind: 'unverified',
-        title: 'Google account email not verified',
-        message:
-          'Firestore security rules require a verified email address to save changes. Sign in with a verified Google account.',
-      });
-    }
-
-    try {
-      const cloudMetas = await listCloudFloors(uid);
-      const editsEntries = await Promise.all(
-        cloudMetas.map(async (meta) => {
-          const edits = await fetchCloudFloorEdits(uid, meta.id);
-          return [meta.id, { meta, edits }] as const;
-        })
-      );
-      const cloudMap = new Map(editsEntries);
-
-      const deletedBundled = new Set(getDeletedBundledFloors(uid));
-      const bundledIds = new Set(BUNDLED_FLOORS.map((cfg) => cfg.id));
-
-      const bundledPlans = await Promise.all(
-        BUNDLED_FLOORS.filter((cfg) => !deletedBundled.has(cfg.id)).map((cfg) => {
-          const cloudEntry = cloudMap.get(cfg.id);
-          const effectiveCfg = cloudEntry?.meta.name
-            ? { ...cfg, name: cloudEntry.meta.name }
-            : cfg;
-          return loadBundledFloor(
-            effectiveCfg,
-            cloudEntry?.meta.offset,
-            cloudEntry?.edits
-          );
-        })
-      );
-
-      const customCloudPlans: FloorPlan[] = [];
-      cloudMap.forEach(({ meta, edits }, floorId) => {
-        if (bundledIds.has(floorId)) return;
-        const sizedEmptyLayer: RawFloorLayer = {
-          rows: [],
-          rowCount: Math.max(1, meta.rowCount),
-          colCount: Math.max(1, meta.colCount),
-        };
-        customCloudPlans.push(
-          buildFloorPlan({
-            id: floorId,
-            name: meta.name || floorId,
-            source: 'uploaded',
-            portLayer: sizedEmptyLayer,
-            pcLayer: EMPTY_LAYER,
-            offset: meta.offset,
-            edits,
-          })
-        );
-      });
-
-      const combined = [...bundledPlans, ...customCloudPlans];
-      setFloors(combined);
-      setActiveFloorId((prev) =>
-        prev && combined.some((f) => f.id === prev) ? prev : combined[0]?.id || ''
-      );
-      if (emailVerified) {
-        setCloudError(null);
-      }
-      setSyncLabel('Synced to Firestore');
-    } catch (err) {
-      const parsed = parseCloudError(err);
-      setCloudError(parsed);
-      setSyncLabel('Firestore sync error');
-      setFloors([]);
-      setActiveFloorId('');
-    } finally {
-      setLoadingFloors(false);
-    }
-  }, []);
-
-  // Subscribe to Firebase Auth state (strictly blocks floor plan access until signed in)
+  // Subscribe to Firebase Auth state (blocks floor plan access until signed in)
   useEffect(() => {
     if (firebaseStartupError || !auth) {
       setAuthReady(true);
@@ -232,21 +172,208 @@ export default function App() {
       setAuthError(null);
 
       if (!currentUser) {
+        legacyMigrationCheckedRef.current = null;
+        fetchedEditsIdsRef.current.clear();
+        setCloudMetas([]);
+        setCloudEditsByFloor({});
         setFloors([]);
         setActiveFloorId('');
+        setIsShowingDefaults(false);
         setDrawerTarget(null);
         setZoneFilter('');
         setSearchQuery('');
         setSyncLabel('Signed out');
         setCloudError(null);
-        return;
       }
-
-      loadFloorsForUser(currentUser.uid, currentUser.emailVerified);
     });
 
     return unsubscribe;
-  }, [loadFloorsForUser]);
+  }, []);
+
+  // Real-time subscription to the SINGLE SHARED team workspace: workspaces/shared/floors
+  const uid = user?.uid;
+  const emailVerified = Boolean(user?.emailVerified);
+  useEffect(() => {
+    if (!authReady || !uid) return;
+
+    setLoadingFloors(true);
+    setSyncLabel('Syncing shared workspace...');
+
+    if (!emailVerified) {
+      setCloudError({
+        kind: 'unverified',
+        title: 'Google account email not verified',
+        message:
+          'Cloud Firestore rules require a verified Google email to access the shared team workspace.',
+      });
+      setLoadingFloors(false);
+      setSyncLabel('Email verification required');
+      return;
+    }
+
+    let cancelled = false;
+    const unsubscribe = subscribeSharedFloors(
+      async (metas) => {
+        if (cancelled) return;
+
+        // If shared workspace is genuinely empty, check once if this user has legacy personal floors to migrate
+        if (metas.length === 0) {
+          if (legacyMigrationCheckedRef.current !== uid) {
+            legacyMigrationCheckedRef.current = uid;
+            const migrated = await migrateLegacyUserFloorsToShared(uid);
+            if (migrated > 0) {
+              if (!cancelled) {
+                showToast(
+                  `Migrated ${migrated} floor${migrated === 1 ? '' : 's'} into shared team workspace`
+                );
+              }
+              return; // onSnapshot will immediately re-fire with migrated shared floors
+            }
+          }
+
+          // Shared workspace is genuinely empty: show the 3 default blueprint templates
+          const blueprints = await ensureDefaultBlueprints();
+          if (cancelled) return;
+          setCloudMetas([]);
+          setIsShowingDefaults(true);
+          setFloors(BUNDLED_FLOORS.map((cfg) => blueprints[cfg.id]).filter(Boolean));
+          setActiveFloorId((prev) =>
+            prev && BUNDLED_FLOORS.some((b) => b.id === prev) ? prev : BUNDLED_FLOORS[0].id
+          );
+          setCloudError(null);
+          setSyncLabel('Shared workspace · Defaults');
+          setLoadingFloors(false);
+          return;
+        }
+
+        // Shared workspace has floors — display ONLY those shared floors for every account
+        setIsShowingDefaults(false);
+        setCloudMetas(metas);
+        setCloudError(null);
+        setSyncLabel('Live · Shared workspace');
+
+        // Ensure bundled CSV base is available only if a shared floor matches a bundled floor ID
+        const hasBundledId = metas.some((m) => BUNDLED_FLOORS.some((b) => b.id === m.id));
+        if (hasBundledId) {
+          ensureDefaultBlueprints().catch(() => {
+            // Non-fatal; floor edits still render
+          });
+        }
+
+        // Fetch edits once for newly discovered floors so summary counts stay accurate before clicking each tab
+        const missingIds = metas
+          .map((m) => m.id)
+          .filter((id) => !fetchedEditsIdsRef.current.has(id));
+        if (missingIds.length > 0) {
+          missingIds.forEach((id) => fetchedEditsIdsRef.current.add(id));
+          try {
+            const entries = await Promise.all(
+              missingIds.map(async (id) => {
+                const edits = await fetchSharedFloorEdits(id);
+                return [id, edits] as const;
+              })
+            );
+            if (!cancelled) {
+              setCloudEditsByFloor((prev) => {
+                const next = { ...prev };
+                for (const [id, edits] of entries) {
+                  next[id] = edits;
+                }
+                return next;
+              });
+            }
+          } catch (err) {
+            if (!cancelled) {
+              setCloudError(parseCloudError(err));
+              setSyncLabel('Firestore sync error');
+            }
+          }
+        }
+
+        setLoadingFloors(false);
+      },
+      (err) => {
+        if (cancelled) return;
+        setCloudError(parseCloudError(err));
+        setSyncLabel('Firestore sync error');
+        setFloors([]);
+        setCloudMetas([]);
+        setLoadingFloors(false);
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [authReady, uid, emailVerified, syncRetryNonce, ensureDefaultBlueprints, showToast]);
+
+  // Real-time edits listener for the currently active shared floor (only when it exists in Firestore)
+  const cloudFloorIds = useMemo(() => new Set(cloudMetas.map((m) => m.id)), [cloudMetas]);
+  useEffect(() => {
+    if (!authReady || !uid || !emailVerified || !activeFloorId) return;
+    if (!cloudFloorIds.has(activeFloorId)) return;
+
+    const unsubscribe = subscribeSharedFloorEdits(
+      activeFloorId,
+      (edits) => {
+        fetchedEditsIdsRef.current.add(activeFloorId);
+        setCloudEditsByFloor((prev) => ({
+          ...prev,
+          [activeFloorId]: edits,
+        }));
+      },
+      (err) => {
+        setCloudError(parseCloudError(err));
+        setSyncLabel('Firestore sync error');
+      }
+    );
+
+    return unsubscribe;
+  }, [authReady, uid, emailVerified, activeFloorId, cloudFloorIds]);
+
+  // Rebuild renderable FloorPlan[] whenever shared metadata, live edits, or base blueprints change
+  useEffect(() => {
+    if (isShowingDefaults || cloudMetas.length === 0) return;
+
+    const bundledIds = new Set(BUNDLED_FLOORS.map((cfg) => cfg.id));
+    const built = cloudMetas.map((meta) => {
+      const edits = cloudEditsByFloor[meta.id] || {};
+      if (bundledIds.has(meta.id) && defaultBlueprints[meta.id]) {
+        const base = defaultBlueprints[meta.id];
+        return buildFloorPlan({
+          id: meta.id,
+          name: meta.name || base.name,
+          source: 'bundled',
+          portLayer: base.portLayer,
+          pcLayer: base.pcLayer,
+          offset: meta.offset,
+          colorPriority: base.colorPriority,
+          edits,
+        });
+      }
+
+      const sizedEmptyLayer: RawFloorLayer = {
+        rows: [],
+        rowCount: Math.max(1, meta.rowCount),
+        colCount: Math.max(1, meta.colCount),
+      };
+      return buildFloorPlan({
+        id: meta.id,
+        name: meta.name || meta.id,
+        source: 'uploaded',
+        portLayer: sizedEmptyLayer,
+        pcLayer: EMPTY_LAYER,
+        offset: meta.offset,
+        edits,
+      });
+    });
+
+    setFloors(built);
+    setActiveFloorId((prev) =>
+      prev && built.some((f) => f.id === prev) ? prev : built[0]?.id || ''
+    );
+  }, [isShowingDefaults, cloudMetas, cloudEditsByFloor, defaultBlueprints]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+K search, Escape close overlays)
   useEffect(() => {
@@ -379,39 +506,31 @@ export default function App() {
     []
   );
 
-  // Save single workstation edit to Cloud Firestore
+  // Save single workstation edit to shared Cloud Firestore workspace
   const handleSaveWorkstation = useCallback(
     async (edit: WorkstationEditRecord) => {
       if (!activeFloor || !user) return;
       const key = makeCellKey(edit.row, edit.col);
-      const nextEdits = { ...activeFloor.edits, [key]: edit };
-      const updatedFloor = buildFloorPlan({
-        id: activeFloor.id,
-        name: activeFloor.name,
-        source: activeFloor.source,
-        portLayer: activeFloor.portLayer,
-        pcLayer: activeFloor.pcLayer,
-        offset: activeFloor.offset,
-        colorPriority: activeFloor.colorPriority,
-        edits: nextEdits,
-      });
 
       setSyncLabel('Saving...');
       try {
         await saveCloudWorkstationEdit({
           floorId: activeFloor.id,
           floorName: activeFloor.name,
-          offset: updatedFloor.offset,
-          rowCount: updatedFloor.rowCount,
-          colCount: updatedFloor.colCount,
+          offset: activeFloor.offset,
+          rowCount: Math.max(activeFloor.rowCount, edit.row + 1),
+          colCount: Math.max(activeFloor.colCount, edit.col + 1),
           cellKey: key,
           edit,
         });
-        setFloors((prev) => prev.map((f) => (f.id === activeFloor.id ? updatedFloor : f)));
+        setCloudEditsByFloor((prev) => ({
+          ...prev,
+          [activeFloor.id]: { ...(prev[activeFloor.id] || {}), [key]: edit },
+        }));
         setDrawerTarget(null);
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
-        showToast(`Saved ${edit.portNumber || edit.pcName || key} to Firestore`);
+        setSyncLabel('Live · Shared workspace');
+        showToast(`Saved ${edit.portNumber || edit.pcName || key} to shared workspace`);
       } catch (err) {
         setCloudError(parseCloudError(err));
         setSyncLabel('Firestore write failed');
@@ -421,35 +540,23 @@ export default function App() {
     [activeFloor, user, showToast]
   );
 
-  // Apply layer alignment offset & persist to Cloud Firestore
+  // Apply layer alignment offset & persist to shared workspace
   const handleApplyAlignment = useCallback(
     async (offset: AlignmentOffset) => {
       if (!activeFloor || !user) return;
-      const updatedFloor = buildFloorPlan({
-        id: activeFloor.id,
-        name: activeFloor.name,
-        source: activeFloor.source,
-        portLayer: activeFloor.portLayer,
-        pcLayer: activeFloor.pcLayer,
-        offset,
-        colorPriority: activeFloor.colorPriority,
-        edits: activeFloor.edits,
-      });
-
       setSyncLabel('Saving...');
       try {
         await upsertCloudFloorMeta({
           floorId: activeFloor.id,
           name: activeFloor.name,
           offset,
-          rowCount: updatedFloor.rowCount,
-          colCount: updatedFloor.colCount,
+          rowCount: activeFloor.rowCount,
+          colCount: activeFloor.colCount,
         });
-        setFloors((prev) => prev.map((f) => (f.id === activeFloor.id ? updatedFloor : f)));
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
+        setSyncLabel('Live · Shared workspace');
         showToast(
-          `Alignment (${offset.dr >= 0 ? `+${offset.dr}` : offset.dr}, ${offset.dc >= 0 ? `+${offset.dc}` : offset.dc}) saved to Firestore`
+          `Alignment (${offset.dr >= 0 ? `+${offset.dr}` : offset.dr}, ${offset.dc >= 0 ? `+${offset.dc}` : offset.dc}) saved to shared workspace`
         );
       } catch (err) {
         setCloudError(parseCloudError(err));
@@ -460,7 +567,7 @@ export default function App() {
     [activeFloor, user, showToast]
   );
 
-  // Import .xlsx / .xls workbooks or paired CSVs and persist floors + workstation cells to Cloud Firestore
+  // Import .xlsx / .xls workbooks or paired CSVs directly into shared Cloud Firestore workspace
   const handleImportFloorFiles = useCallback(
     async (files: File[], options?: ImportWorkbookOptions) => {
       if (!user) return;
@@ -469,8 +576,9 @@ export default function App() {
         throw new Error('No populated sheets or CSV rows were found.');
       }
 
-      setSyncLabel('Saving imported floors...');
+      setSyncLabel('Saving to shared workspace...');
       try {
+        const editsSnapshot: Record<string, Record<string, WorkstationEditRecord>> = {};
         for (const plan of imported) {
           const cellUpdates = extractFloorWorkstationEdits(plan);
           await saveCloudBulkEdits({
@@ -481,18 +589,15 @@ export default function App() {
             colCount: plan.colCount,
             updates: cellUpdates,
           });
-          unmarkDeletedBundledFloor(user.uid, plan.id);
+          fetchedEditsIdsRef.current.add(plan.id);
+          editsSnapshot[plan.id] = cellUpdates;
         }
 
-        setFloors((prev) => {
-          const next = [...prev];
-          for (const plan of imported) {
-            const existingIdx = next.findIndex((f) => f.id === plan.id);
-            if (existingIdx >= 0) next[existingIdx] = plan;
-            else next.push(plan);
-          }
-          return next;
-        });
+        setCloudEditsByFloor((prev) => ({ ...prev, ...editsSnapshot }));
+        setActiveFloorId(imported[0].id);
+        setZoneFilter('');
+        setCloudError(null);
+        setSyncLabel('Live · Shared workspace');
 
         let coloredCount = 0;
         let pairedCount = 0;
@@ -513,12 +618,8 @@ export default function App() {
         if (coloredCount > 0) {
           details.push(`${coloredCount} colored cell${coloredCount === 1 ? '' : 's'}`);
         }
-        details.push('synced');
+        details.push('shared');
 
-        setActiveFloorId(imported[0].id);
-        setZoneFilter('');
-        setCloudError(null);
-        setSyncLabel('Synced to Firestore');
         showToast(
           `Imported ${imported.length} floor${imported.length === 1 ? '' : 's'} (${details.join(' · ')})`
         );
@@ -545,7 +646,7 @@ export default function App() {
     }
   }, [activeFloor, displayMode, showToast]);
 
-  // Bulk apply or clear custom highlight color across all matched search cells in Firestore
+  // Bulk apply or clear custom highlight color across matched search cells in shared workspace
   const handleBulkColorMatches = useCallback(
     async (color: string | null) => {
       if (!activeFloor || !user || searchMatchKeys.length === 0) return;
@@ -573,18 +674,6 @@ export default function App() {
       const count = Object.keys(updates).length;
       if (count === 0) return;
 
-      const nextEdits = { ...activeFloor.edits, ...updates };
-      const updatedFloor = buildFloorPlan({
-        id: activeFloor.id,
-        name: activeFloor.name,
-        source: activeFloor.source,
-        portLayer: activeFloor.portLayer,
-        pcLayer: activeFloor.pcLayer,
-        offset: activeFloor.offset,
-        colorPriority: activeFloor.colorPriority,
-        edits: nextEdits,
-      });
-
       const actionLabel = validHex
         ? `Applied ${validHex} to ${count} matched cell${count === 1 ? '' : 's'}`
         : `Cleared custom color on ${count} matched cell${count === 1 ? '' : 's'}`;
@@ -594,15 +683,18 @@ export default function App() {
         await saveCloudBulkEdits({
           floorId: activeFloor.id,
           floorName: activeFloor.name,
-          offset: updatedFloor.offset,
-          rowCount: updatedFloor.rowCount,
-          colCount: updatedFloor.colCount,
+          offset: activeFloor.offset,
+          rowCount: activeFloor.rowCount,
+          colCount: activeFloor.colCount,
           updates,
         });
-        setFloors((prev) => prev.map((f) => (f.id === activeFloor.id ? updatedFloor : f)));
+        setCloudEditsByFloor((prev) => ({
+          ...prev,
+          [activeFloor.id]: { ...(prev[activeFloor.id] || {}), ...updates },
+        }));
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
-        showToast(`${actionLabel} · Synced`);
+        setSyncLabel('Live · Shared workspace');
+        showToast(`${actionLabel} · Shared`);
       } catch (err) {
         setCloudError(parseCloudError(err));
         setSyncLabel('Firestore write failed');
@@ -612,7 +704,7 @@ export default function App() {
     [activeFloor, user, searchMatchKeys, showToast]
   );
 
-  // Rename floor in Cloud Firestore
+  // Rename floor in shared Cloud Firestore workspace
   const handleConfirmRenameFloor = useCallback(
     async (floorId: string, newName: string) => {
       if (!user) return;
@@ -628,22 +720,24 @@ export default function App() {
           rowCount: target.rowCount,
           colCount: target.colCount,
         });
-        setFloors((prev) =>
-          prev.map((f) => (f.id === floorId ? { ...f, name: newName } : f))
-        );
+        if (isShowingDefaults) {
+          setFloors((prev) =>
+            prev.map((f) => (f.id === floorId ? { ...f, name: newName } : f))
+          );
+        }
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
-        showToast(`Renamed to "${newName}" · Synced to Firestore`);
+        setSyncLabel('Live · Shared workspace');
+        showToast(`Renamed to "${newName}" · Synced for team`);
       } catch (err) {
         setCloudError(parseCloudError(err));
         setSyncLabel('Firestore write failed');
         showToast('Failed to rename floor in Firestore');
       }
     },
-    [floors, user, showToast]
+    [floors, user, isShowingDefaults, showToast]
   );
 
-  // Delete floor and its edits from Cloud Firestore
+  // Delete floor and its edits from shared Cloud Firestore workspace
   const handleConfirmDeleteFloor = useCallback(
     async (floorId: string) => {
       if (!user) return;
@@ -654,11 +748,18 @@ export default function App() {
 
       setSyncLabel('Deleting...');
       try {
-        await deleteCloudFloor(floorId);
-        if (BUNDLED_FLOORS.some((b) => b.id === floorId)) {
-          markDeletedBundledFloor(user.uid, floorId);
+        if (!isShowingDefaults) {
+          await deleteCloudFloor(floorId);
         }
-        setFloors(remaining);
+        fetchedEditsIdsRef.current.delete(floorId);
+        setCloudEditsByFloor((prev) => {
+          const next = { ...prev };
+          delete next[floorId];
+          return next;
+        });
+        if (isShowingDefaults) {
+          setFloors(remaining);
+        }
         if (activeFloorId === floorId) {
           const nextFloor = remaining[idx] || remaining[idx - 1] || null;
           setActiveFloorId(nextFloor?.id || '');
@@ -668,25 +769,47 @@ export default function App() {
           setActiveMatchIndex(0);
         }
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
-        showToast(`Deleted "${target.name}" from Firestore`);
+        setSyncLabel('Live · Shared workspace');
+        showToast(`Deleted "${target.name}" from shared workspace`);
       } catch (err) {
         setCloudError(parseCloudError(err));
         setSyncLabel('Firestore delete failed');
         showToast('Failed to delete floor from Firestore');
       }
     },
-    [floors, activeFloorId, user, showToast]
+    [floors, activeFloorId, user, isShowingDefaults, showToast]
   );
 
+  // Explicitly seed the 3 default floors into the shared workspace
   const handleRestoreDefaultFloors = useCallback(async () => {
     if (!user) return;
-    clearDeletedBundledFloors(user.uid);
-    await loadFloorsForUser(user.uid, user.emailVerified);
-    showToast('Restored default floors (3rd, 4th, 10th)');
-  }, [user, loadFloorsForUser, showToast]);
+    setLoadingFloors(true);
+    setSyncLabel('Seeding default floors...');
+    try {
+      const blueprints = await ensureDefaultBlueprints();
+      for (const cfg of BUNDLED_FLOORS) {
+        const bp = blueprints[cfg.id];
+        if (!bp) continue;
+        await upsertCloudFloorMeta({
+          floorId: bp.id,
+          name: bp.name,
+          offset: bp.offset,
+          rowCount: bp.rowCount,
+          colCount: bp.colCount,
+        });
+      }
+      setCloudError(null);
+      setSyncLabel('Live · Shared workspace');
+      showToast('Added default floors (3rd, 4th, 10th) to shared workspace');
+    } catch (err) {
+      setCloudError(parseCloudError(err));
+      setSyncLabel('Firestore write failed');
+    } finally {
+      setLoadingFloors(false);
+    }
+  }, [user, ensureDefaultBlueprints, showToast]);
 
-  // Bulk asset update on current floor & persist to Cloud Firestore
+  // Bulk asset update on current floor & persist to shared workspace
   const handleBulkUpdateAssets = useCallback(
     async (file: File) => {
       if (!activeFloor || !user) return;
@@ -696,33 +819,25 @@ export default function App() {
           'No matching workstations found. Include port_number, pc_name, or row/col columns.'
         );
       }
-      const nextEdits = { ...activeFloor.edits, ...updates };
-      const updatedFloor = buildFloorPlan({
-        id: activeFloor.id,
-        name: activeFloor.name,
-        source: activeFloor.source,
-        portLayer: activeFloor.portLayer,
-        pcLayer: activeFloor.pcLayer,
-        offset: activeFloor.offset,
-        colorPriority: activeFloor.colorPriority,
-        edits: nextEdits,
-      });
 
       setSyncLabel('Saving...');
       try {
         await saveCloudBulkEdits({
           floorId: activeFloor.id,
           floorName: activeFloor.name,
-          offset: updatedFloor.offset,
-          rowCount: updatedFloor.rowCount,
-          colCount: updatedFloor.colCount,
+          offset: activeFloor.offset,
+          rowCount: activeFloor.rowCount,
+          colCount: activeFloor.colCount,
           updates,
         });
-        setFloors((prev) => prev.map((f) => (f.id === activeFloor.id ? updatedFloor : f)));
+        setCloudEditsByFloor((prev) => ({
+          ...prev,
+          [activeFloor.id]: { ...(prev[activeFloor.id] || {}), ...updates },
+        }));
         setCloudError(null);
-        setSyncLabel('Synced to Firestore');
+        setSyncLabel('Live · Shared workspace');
         showToast(
-          `Updated ${matched} workstation${matched === 1 ? '' : 's'}${skipped ? ` (${skipped} skipped)` : ''} · Synced`
+          `Updated ${matched} workstation${matched === 1 ? '' : 's'}${skipped ? ` (${skipped} skipped)` : ''} · Shared`
         );
       } catch (err) {
         const parsed = parseCloudError(err);
@@ -766,9 +881,9 @@ export default function App() {
   }, []);
 
   const handleRetrySync = useCallback(() => {
-    if (!user) return;
-    loadFloorsForUser(user.uid, user.emailVerified);
-  }, [user, loadFloorsForUser]);
+    fetchedEditsIdsRef.current.clear();
+    setSyncRetryNonce((n) => n + 1);
+  }, []);
 
   // 1. Checking auth session
   if (!authReady) {
@@ -856,7 +971,7 @@ export default function App() {
       {loadingFloors ? (
         <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500">
           <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
-          <span className="text-sm font-medium">Loading floor plans from Cloud Firestore...</span>
+          <span className="text-sm font-medium">Loading shared workspace from Cloud Firestore...</span>
         </div>
       ) : activeFloor ? (
         <FloorGrid
@@ -879,12 +994,12 @@ export default function App() {
             </div>
             <div className="space-y-1.5">
               <h2 className="text-base font-semibold text-slate-900">
-                {cloudError ? 'Unable to load floor plans' : 'No floors available'}
+                {cloudError ? 'Unable to load shared workspace' : 'Shared workspace is empty'}
               </h2>
               <p className="text-sm text-slate-600 leading-relaxed">
                 {cloudError
-                  ? 'Resolve the Firestore error above and retry syncing your workspace.'
-                  : 'Import an Excel workbook (.xlsx/.xls) or paired CSV floor sheets to sync them to Cloud Firestore.'}
+                  ? 'Resolve the Firestore error above and retry syncing the shared workspace.'
+                  : 'Import an Excel workbook (.xlsx/.xls) or paired CSV floor sheets to share them with your team.'}
               </p>
             </div>
             <div className="flex items-center justify-center gap-2.5 pt-1">
@@ -913,7 +1028,7 @@ export default function App() {
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-600 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 hover:text-slate-900 transition-colors cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    Restore Defaults
+                    Seed Defaults
                   </button>
                 </>
               )}
