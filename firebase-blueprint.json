@@ -1,0 +1,155 @@
+{
+  "entities": {
+    "FloorMeta": {
+      "title": "FloorMeta",
+      "description": "Metadata and layer alignment offset for a single IT floor plan owned by a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who owns this floor plan."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Display name of the floor (e.g. 3rd Floor)."
+        },
+        "offsetRow": {
+          "type": "integer",
+          "description": "Row offset applied to the PC name layer relative to the port layer."
+        },
+        "offsetCol": {
+          "type": "integer",
+          "description": "Column offset applied to the PC name layer relative to the port layer."
+        },
+        "rowCount": {
+          "type": "integer",
+          "description": "Number of grid rows."
+        },
+        "colCount": {
+          "type": "integer",
+          "description": "Number of grid columns."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when alignment or metadata was last updated."
+        }
+      },
+      "required": ["ownerId", "name", "offsetRow", "offsetCol", "rowCount", "colCount", "updatedAt"]
+    },
+    "WorkstationEdit": {
+      "title": "WorkstationEdit",
+      "description": "Edited workstation port, PC name, zone, notes, and 6 peripheral asset records.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the owning user."
+        },
+        "floorId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent floor document ID."
+        },
+        "row": {
+          "type": "integer",
+          "description": "Zero-indexed grid row."
+        },
+        "col": {
+          "type": "integer",
+          "description": "Zero-indexed grid column."
+        },
+        "portNumber": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Wall/desk port identifier."
+        },
+        "pcName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Assigned workstation hostname."
+        },
+        "stationType": {
+          "type": "string",
+          "enum": ["agent", "support", "printer", "boardroom", "network", "other"],
+          "description": "Port/station purpose category."
+        },
+        "customColor": {
+          "type": "string",
+          "maxLength": 7,
+          "pattern": "^(#[0-9a-fA-F]{6})?$",
+          "description": "Optional custom highlight hex color (or empty string for status default)."
+        },
+        "zone": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Room or zone label."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional maintenance or desk notes."
+        },
+        "cpuSerial": { "type": "string", "maxLength": 80 },
+        "cpuTag": { "type": "string", "maxLength": 80 },
+        "monitor1Serial": { "type": "string", "maxLength": 80 },
+        "monitor1Tag": { "type": "string", "maxLength": 80 },
+        "monitor2Serial": { "type": "string", "maxLength": 80 },
+        "monitor2Tag": { "type": "string", "maxLength": 80 },
+        "headsetSerial": { "type": "string", "maxLength": 80 },
+        "headsetTag": { "type": "string", "maxLength": 80 },
+        "mouseSerial": { "type": "string", "maxLength": 80 },
+        "mouseTag": { "type": "string", "maxLength": 80 },
+        "keyboardSerial": { "type": "string", "maxLength": 80 },
+        "keyboardTag": { "type": "string", "maxLength": 80 },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when workstation record was saved."
+        }
+      },
+      "required": [
+        "ownerId",
+        "floorId",
+        "row",
+        "col",
+        "portNumber",
+        "pcName",
+        "stationType",
+        "customColor",
+        "zone",
+        "notes",
+        "cpuSerial",
+        "cpuTag",
+        "monitor1Serial",
+        "monitor1Tag",
+        "monitor2Serial",
+        "monitor2Tag",
+        "headsetSerial",
+        "headsetTag",
+        "mouseSerial",
+        "mouseTag",
+        "keyboardSerial",
+        "keyboardTag",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/floors/{floorId}": {
+      "schema": { "$ref": "#/entities/FloorMeta" },
+      "description": "Per-user floor plan metadata and PC-to-Port layer alignment offsets."
+    },
+    "/users/{userId}/floors/{floorId}/edits/{cellKey}": {
+      "schema": { "$ref": "#/entities/WorkstationEdit" },
+      "description": "Sparse per-user workstation edits and peripheral asset records keyed by r{row}_c{col}."
+    }
+  }
+}

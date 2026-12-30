@@ -1,0 +1,201 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidFloorId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isOwner(userId) && request.auth.token.email_verified == true;
+    }
+
+    function isBoundedString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidFloorMeta(data, userId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 64
+        && data.offsetRow is int
+        && data.offsetRow >= -200
+        && data.offsetRow <= 200
+        && data.offsetCol is int
+        && data.offsetCol >= -200
+        && data.offsetCol <= 200
+        && data.rowCount is int
+        && data.rowCount >= 0
+        && data.rowCount <= 500
+        && data.colCount is int
+        && data.colCount >= 0
+        && data.colCount <= 500
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkstationEdit(data, userId, floorId) {
+      return data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.floorId is string
+        && data.floorId == floorId
+        && data.floorId.size() <= 64
+        && data.floorId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.row is int
+        && data.row >= 0
+        && data.row <= 500
+        && data.col is int
+        && data.col >= 0
+        && data.col <= 500
+        && isBoundedString(data.portNumber, 64)
+        && isBoundedString(data.pcName, 80)
+        && data.stationType is string
+        && data.stationType in ['agent', 'support', 'printer', 'boardroom', 'network', 'other']
+        && data.customColor is string
+        && data.customColor.size() <= 7
+        && data.customColor.matches('^(#[0-9a-fA-F]{6})?$')
+        && isBoundedString(data.zone, 80)
+        && isBoundedString(data.notes, 500)
+        && isBoundedString(data.cpuSerial, 80)
+        && isBoundedString(data.cpuTag, 80)
+        && isBoundedString(data.monitor1Serial, 80)
+        && isBoundedString(data.monitor1Tag, 80)
+        && isBoundedString(data.monitor2Serial, 80)
+        && isBoundedString(data.monitor2Tag, 80)
+        && isBoundedString(data.headsetSerial, 80)
+        && isBoundedString(data.headsetTag, 80)
+        && isBoundedString(data.mouseSerial, 80)
+        && isBoundedString(data.mouseTag, 80)
+        && isBoundedString(data.keyboardSerial, 80)
+        && isBoundedString(data.keyboardTag, 80)
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/floors/{floorId} {
+      allow get: if isValidId(userId) && isValidFloorId(floorId) && isOwner(userId);
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidFloorId(floorId)
+        && isValidFloorMeta(incoming(), userId)
+        && incoming().keys().hasAll(['ownerId', 'name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt'])
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidFloorMeta(incoming(), userId)
+        && isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidFloorId(floorId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'offsetRow', 'offsetCol', 'rowCount', 'colCount', 'updatedAt']);
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidFloorId(floorId)
+        && existing().ownerId == request.auth.uid;
+
+      match /edits/{cellKey} {
+        allow get: if isValidId(userId)
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && isOwner(userId)
+          && get(/databases/$(database)/documents/users/$(userId)/floors/$(floorId)).data.ownerId == request.auth.uid;
+
+        allow list: if isOwner(userId)
+          && resource.data.ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/users/$(userId)/floors/$(floorId)).data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && isValidWorkstationEdit(incoming(), userId, floorId)
+          && incoming().keys().hasAll([
+            'ownerId', 'floorId', 'row', 'col',
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ])
+          && incoming().keys().hasOnly([
+            'ownerId', 'floorId', 'row', 'col',
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ])
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId)/floors/$(floorId))
+          && get(/databases/$(database)/documents/users/$(userId)/floors/$(floorId)).data.ownerId == request.auth.uid;
+
+        allow update: if isValidWorkstationEdit(incoming(), userId, floorId)
+          && isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && incoming().ownerId == existing().ownerId
+          && incoming().floorId == existing().floorId
+          && incoming().row == existing().row
+          && incoming().col == existing().col
+          && incoming().updatedAt == request.time
+          && get(/databases/$(database)/documents/users/$(userId)/floors/$(floorId)).data.ownerId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'portNumber', 'pcName', 'stationType', 'customColor', 'zone', 'notes',
+            'cpuSerial', 'cpuTag',
+            'monitor1Serial', 'monitor1Tag',
+            'monitor2Serial', 'monitor2Tag',
+            'headsetSerial', 'headsetTag',
+            'mouseSerial', 'mouseTag',
+            'keyboardSerial', 'keyboardTag',
+            'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidFloorId(floorId)
+          && isValidId(cellKey)
+          && existing().ownerId == request.auth.uid
+          && get(/databases/$(database)/documents/users/$(userId)/floors/$(floorId)).data.ownerId == request.auth.uid;
+      }
+    }
+  }
+}

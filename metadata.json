@@ -1,0 +1,6 @@
+{
+  "name": "FloorGrid IT",
+  "description": "Interactive IT asset floor plan workbench for tracking workstation ports, PC names, and peripheral inventories across multi-layer spreadsheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
