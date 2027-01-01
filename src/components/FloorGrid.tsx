@@ -106,8 +106,8 @@ const GridCell = memo(function GridCell({
         style={customStyle}
         title={customHex ? `Empty cell ${colToLetters(col)}${row + 1}\nCustom color: ${customHex}` : undefined}
         aria-label={`Empty cell ${colToLetters(col)}${row + 1}`}
-        className={`relative w-full h-full border-r border-b border-slate-100/80 transition-colors cursor-pointer ${
-          customHex ? 'hover:brightness-95' : 'hover:bg-blue-50/40'
+        className={`relative w-full h-full border-r border-b border-slate-100/80 transition-[background-color,border-color,color,box-shadow] [backface-visibility:hidden] cursor-pointer ${
+          customHex ? 'hover:shadow-[inset_0_0_0_999px_rgba(15,23,42,0.08)]' : 'hover:bg-blue-50/40'
         }`}
       />
     );
@@ -310,8 +310,8 @@ const GridCell = memo(function GridCell({
         .filter(Boolean)
         .join('\n')}
       className={[
-        'relative w-full h-full px-1 py-0.5 border rounded-[3px] flex flex-col items-center justify-center text-center transition-colors cursor-pointer overflow-hidden',
-        customHex ? `${statusBorderClass} hover:brightness-95` : statusClasses,
+        'relative w-full h-full px-1 py-0.5 border rounded-[3px] flex flex-col items-center justify-center text-center transition-[background-color,border-color,color,box-shadow] [backface-visibility:hidden] cursor-pointer overflow-hidden',
+        customHex ? `${statusBorderClass} hover:shadow-[inset_0_0_0_999px_rgba(15,23,42,0.08)]` : statusClasses,
         isDimmed && !isMultiSelected ? 'opacity-20 grayscale' : 'opacity-100',
         isSelected && !isMultiSelected ? 'ring-2 ring-slate-900 z-20' : '',
         highlightMissingHeadset && isMissingHeadset && !isMultiSelected && !isActiveMatch
@@ -545,13 +545,13 @@ export function FloorGrid({
         const worldY = (cursorY - panRef.current.y) / prevZ;
         onZoomChange(nextZ);
         setPan({
-          x: cursorX - worldX * nextZ,
-          y: cursorY - worldY * nextZ,
+          x: Math.round(cursorX - worldX * nextZ),
+          y: Math.round(cursorY - worldY * nextZ),
         });
       } else {
         setPan((prev) => ({
-          x: prev.x - (e.shiftKey ? e.deltaY : e.deltaX),
-          y: prev.y - (e.shiftKey ? 0 : e.deltaY),
+          x: Math.round(prev.x - (e.shiftKey ? e.deltaY : e.deltaX)),
+          y: Math.round(prev.y - (e.shiftKey ? 0 : e.deltaY)),
         }));
       }
     };
@@ -574,8 +574,8 @@ export function FloorGrid({
       const worldY = (cy - panRef.current.y) / prevZ;
       onZoomChange(nextZ);
       setPan({
-        x: cx - worldX * nextZ,
-        y: cy - worldY * nextZ,
+        x: Math.round(cx - worldX * nextZ),
+        y: Math.round(cy - worldY * nextZ),
       });
     },
     [onZoomChange]
@@ -661,8 +661,8 @@ export function FloorGrid({
       const worldY = (ps.midY - ps.panY) / ps.zoom;
       onZoomChange(nextZ);
       setPan({
-        x: midX - worldX * nextZ,
-        y: midY - worldY * nextZ,
+        x: Math.round(midX - worldX * nextZ),
+        y: Math.round(midY - worldY * nextZ),
       });
       return;
     }
@@ -696,8 +696,8 @@ export function FloorGrid({
         setIsDragging(true);
       }
       setPan({
-        x: g.startPanX + dx,
-        y: g.startPanY + dy,
+        x: Math.round(g.startPanX + dx),
+        y: Math.round(g.startPanY + dy),
       });
     }
   };
@@ -794,14 +794,14 @@ export function FloorGrid({
             : 'cursor-grab'
       }`}
     >
-      {/* Transformed GPU-composited floor plan canvas */}
+      {/* Floor plan canvas (rounded 2D translate + no permanent will-change keeps text crisp at rest) */}
       <div
         style={{
           width: gridWidth,
           height: gridHeight,
-          transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+          transform: `translate(${Math.round(pan.x)}px, ${Math.round(pan.y)}px) scale(${zoom})`,
           transformOrigin: '0 0',
-          willChange: 'transform',
+          backfaceVisibility: 'hidden',
         }}
         className="absolute top-0 left-0 bg-white border border-slate-200 rounded-md shadow-sm overflow-hidden"
       >
