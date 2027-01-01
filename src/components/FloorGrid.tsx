@@ -14,10 +14,13 @@ import {
   type FloorCell,
   type FloorPlan,
   type StatusFilter,
+  PERIPHERAL_FILTER_OPTIONS,
   countFilledAssets,
   getContrastTextColor,
+  getMissingPeripheralsForCell,
   getStationTypeLabel,
   getStationTypeShortLabel,
+  isPeripheralPlaceholderEmpty,
   isWorkstationStationType,
   makeCellKey,
   normalizeHexColor,
@@ -33,7 +36,8 @@ interface FloorGridProps {
   selectedCellKey: string | null;
   selectMode: boolean;
   selectedKeysForFloor: Set<string>;
-  missingHeadsetOnly: boolean;
+  missingPeripheralActive: boolean;
+  missingPeripheralKeys: Set<string>;
   zoom: number;
   onZoomChange: (zoom: number) => void;
   onSelectCell: (row: number, col: number, cell: FloorCell | null) => void;
@@ -72,7 +76,7 @@ interface GridCellProps {
   isActiveMatch: boolean;
   isSelected: boolean;
   isMultiSelected: boolean;
-  highlightMissingHeadset: boolean;
+  highlightMissingPeripheral: boolean;
 }
 
 const GridCell = memo(function GridCell({
@@ -85,7 +89,7 @@ const GridCell = memo(function GridCell({
   isActiveMatch,
   isSelected,
   isMultiSelected,
-  highlightMissingHeadset,
+  highlightMissingPeripheral,
 }: GridCellProps) {
   const key = cell?.key || makeCellKey(row, col);
 
@@ -248,9 +252,15 @@ const GridCell = memo(function GridCell({
 
   const statusLetter = cell.status === 'complete' ? 'C' : cell.status === 'missing' ? 'M' : 'V';
   const typeTag = cell.notes || getStationTypeShortLabel(cell.stationType);
-  const headsetSerial = (cell.assets.headset.serial || '').trim();
+  const rawHeadsetSerial = (cell.assets.headset.serial || '').trim();
+  const hasRealHeadsetSerial = !isPeripheralPlaceholderEmpty(rawHeadsetSerial);
+  const headsetSerial = hasRealHeadsetSerial ? rawHeadsetSerial : '';
   const headsetModelText = (cell.headsetModel || '').trim();
-  const isMissingHeadset = isWorkstation && !headsetSerial;
+  const isMissingHeadset = isWorkstation && !hasRealHeadsetSerial;
+  const missingList = isWorkstation ? getMissingPeripheralsForCell(cell) : [];
+  const missingLabels = missingList.map(
+    (k) => PERIPHERAL_FILTER_OPTIONS.find((o) => o.key === k)?.label || k
+  );
   const headsetLine2 = headsetSerial
     ? headsetSerial
     : isNonWorkstation
@@ -304,6 +314,7 @@ const GridCell = memo(function GridCell({
             ? `Assets: ${filled}/6 logged`
             : ''
           : `Status: ${cell.status} (${filled}/6 assets)`,
+        missingLabels.length > 0 ? `Missing: ${missingLabels.join(', ')}` : '',
         customHex ? `Custom color: ${customHex}` : '',
         cell.notes ? `Note: ${cell.notes}` : '',
       ]
@@ -314,11 +325,11 @@ const GridCell = memo(function GridCell({
         customHex ? `${statusBorderClass} hover:shadow-[inset_0_0_0_999px_rgba(15,23,42,0.08)]` : statusClasses,
         isDimmed && !isMultiSelected ? 'opacity-20 grayscale' : 'opacity-100',
         isSelected && !isMultiSelected ? 'ring-2 ring-slate-900 z-20' : '',
-        highlightMissingHeadset && isMissingHeadset && !isMultiSelected && !isActiveMatch
+        highlightMissingPeripheral && !isMultiSelected && !isActiveMatch
           ? 'ring-2 ring-rose-500 ring-offset-[1px] z-20 shadow-xs'
           : '',
         isMultiSelected ? 'ring-2 ring-indigo-600 ring-offset-[1px] z-30 shadow-xs' : '',
-        isMatch && !isActiveMatch && !isMultiSelected && !(highlightMissingHeadset && isMissingHeadset)
+        isMatch && !isActiveMatch && !isMultiSelected && !highlightMissingPeripheral
           ? 'ring-2 ring-blue-500 z-10'
           : '',
         isActiveMatch ? 'search-active-cell ring-2 ring-blue-600' : '',
@@ -334,10 +345,10 @@ const GridCell = memo(function GridCell({
         </span>
       )}
 
-      {/* High-contrast missing-headset warning badge (bottom-right) */}
-      {highlightMissingHeadset && isMissingHeadset && (
+      {/* High-contrast missing-peripheral warning badge (bottom-right) */}
+      {highlightMissingPeripheral && (
         <span
-          aria-label="Missing headset serial"
+          aria-label={`Missing peripherals: ${missingLabels.join(', ')}`}
           className="absolute bottom-[2px] right-[2px] w-3 h-3 rounded-full bg-rose-600 text-white text-[7.5px] font-black leading-none flex items-center justify-center ring-1 ring-white shadow-xs"
         >
           !
@@ -421,7 +432,8 @@ export function FloorGrid({
   selectedCellKey,
   selectMode,
   selectedKeysForFloor,
-  missingHeadsetOnly,
+  missingPeripheralActive,
+  missingPeripheralKeys,
   zoom,
   onZoomChange,
   onSelectCell,
@@ -857,10 +869,7 @@ export function FloorGrid({
                 const cell = floor.cells.get(key);
                 const isWs = cell?.kind === 'workstation';
                 const isReserved = isWs && !isWorkstationStationType(cell.stationType);
-                const isMissingHeadsetCell =
-                  isWs &&
-                  isWorkstationStationType(cell.stationType) &&
-                  !(cell.assets.headset.serial || '').trim();
+                const matchesMissingPeripheral = isWs && missingPeripheralKeys.has(key);
                 const matchesStatus =
                   statusFilter === 'all' ||
                   (statusFilter === 'agent'
@@ -878,7 +887,7 @@ export function FloorGrid({
                 const isDimmed =
                   isWs &&
                   ((hasFilters && (!matchesStatus || !matchesZone)) ||
-                    (missingHeadsetOnly && !isMissingHeadsetCell) ||
+                    (missingPeripheralActive && !matchesMissingPeripheral) ||
                     (searchMatches.size > 0 && !isMatch));
 
                 return (
@@ -893,7 +902,7 @@ export function FloorGrid({
                     isActiveMatch={activeMatchKey === key}
                     isSelected={selectedCellKey === key}
                     isMultiSelected={selectedKeysForFloor.has(key)}
-                    highlightMissingHeadset={missingHeadsetOnly}
+                    highlightMissingPeripheral={missingPeripheralActive && matchesMissingPeripheral}
                   />
                 );
               })

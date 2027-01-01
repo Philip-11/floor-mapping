@@ -216,6 +216,79 @@ export interface FloorPlan {
 
 export type DisplayMode = 'port' | 'pc' | 'both' | 'headset';
 export type StatusFilter = 'all' | WorkstationStatus | 'agent' | 'support' | 'reserved';
+export type PeripheralFilterKey = 'headset' | 'monitor' | 'mouse' | 'keyboard';
+
+export const PERIPHERAL_FILTER_OPTIONS: {
+  key: PeripheralFilterKey;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { key: 'headset', label: 'Headset', shortLabel: 'HS' },
+  { key: 'monitor', label: 'Monitor', shortLabel: 'Mon' },
+  { key: 'mouse', label: 'Mouse', shortLabel: 'Mouse' },
+  { key: 'keyboard', label: 'Keyboard', shortLabel: 'KB' },
+];
+
+export function isPeripheralPlaceholderEmpty(val: unknown): boolean {
+  if (typeof val !== 'string') return true;
+  const trimmed = val.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower === '—' ||
+    lower === '–' ||
+    lower === '-' ||
+    lower === 'no hs' ||
+    lower === 'n/a' ||
+    lower === 'none' ||
+    lower === 'null' ||
+    lower === 'undefined'
+  );
+}
+
+export function isAssetItemPresent(item?: AssetItem | null): boolean {
+  if (!item) return false;
+  return !isPeripheralPlaceholderEmpty(item.serial) || !isPeripheralPlaceholderEmpty(item.tag);
+}
+
+/**
+ * Returns the list of missing peripheral keys for a workstation cell.
+ * Normalizes null, undefined, whitespace, dashes (—, -), and "No HS" as missing.
+ */
+export function getMissingPeripheralsForCell(cell: FloorCell): PeripheralFilterKey[] {
+  if (cell.kind !== 'workstation' || !isWorkstationStationType(cell.stationType)) return [];
+  const missing: PeripheralFilterKey[] = [];
+  if (isPeripheralPlaceholderEmpty(cell.assets?.headset?.serial)) {
+    missing.push('headset');
+  }
+  if (
+    !isAssetItemPresent(cell.assets?.monitor1) &&
+    !isAssetItemPresent(cell.assets?.monitor2)
+  ) {
+    missing.push('monitor');
+  }
+  if (!isAssetItemPresent(cell.assets?.mouse)) {
+    missing.push('mouse');
+  }
+  if (!isAssetItemPresent(cell.assets?.keyboard)) {
+    missing.push('keyboard');
+  }
+  return missing;
+}
+
+export function cellMatchesMissingPeripheralFilter(
+  cell: FloorCell,
+  selected: PeripheralFilterKey[],
+  matchAll: boolean
+): boolean {
+  if (selected.length === 0) return false;
+  if (cell.kind !== 'workstation' || !isWorkstationStationType(cell.stationType)) return false;
+  const missing = getMissingPeripheralsForCell(cell);
+  if (matchAll) {
+    return selected.every((k) => missing.includes(k));
+  }
+  return selected.some((k) => missing.includes(k));
+}
 
 export const ASSET_FIELDS: { key: AssetFieldKey; label: string; shortLabel: string }[] = [
   { key: 'cpu', label: 'CPU / Workstation', shortLabel: 'CPU' },

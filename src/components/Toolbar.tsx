@@ -18,9 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import {
+  PERIPHERAL_FILTER_OPTIONS,
   PRESET_CELL_COLORS,
   VALIDATION_LIMITS,
   type DisplayMode,
+  type PeripheralFilterKey,
   type StatusFilter,
 } from '../types/floorplan';
 
@@ -57,10 +59,16 @@ interface ToolbarProps {
   onUndoLastBulk?: () => void;
   displayMode: DisplayMode;
   onDisplayModeChange: (mode: DisplayMode) => void;
-  missingHeadsetOnly: boolean;
-  missingHeadsetCount: number;
-  onToggleMissingHeadset: () => void;
-  onSelectMissingHeadsets: () => void;
+  missingPeripheralActive: boolean;
+  selectedPeripherals: PeripheralFilterKey[];
+  matchAllPeripherals: boolean;
+  missingPeripheralCount: number;
+  peripheralCounts: Record<PeripheralFilterKey, number>;
+  onToggleMissingFilterActive: () => void;
+  onTogglePeripheralKey: (key: PeripheralFilterKey) => void;
+  onToggleMatchAllPeripherals: () => void;
+  onClearMissingPeripheralFilter: () => void;
+  onSelectMissingPeripherals: () => void;
   statusFilter: StatusFilter;
   onStatusFilterChange: (status: StatusFilter) => void;
   zoneFilter: string;
@@ -95,10 +103,16 @@ export function Toolbar({
   onUndoLastBulk,
   displayMode,
   onDisplayModeChange,
-  missingHeadsetOnly,
-  missingHeadsetCount,
-  onToggleMissingHeadset,
-  onSelectMissingHeadsets,
+  missingPeripheralActive,
+  selectedPeripherals,
+  matchAllPeripherals,
+  missingPeripheralCount,
+  peripheralCounts,
+  onToggleMissingFilterActive,
+  onTogglePeripheralKey,
+  onToggleMatchAllPeripherals,
+  onClearMissingPeripheralFilter,
+  onSelectMissingPeripherals,
   statusFilter,
   onStatusFilterChange,
   zoneFilter,
@@ -123,11 +137,13 @@ export function Toolbar({
   const [rangePrefix, setRangePrefix] = useState('');
   const [rangeAdditive, setRangeAdditive] = useState(true);
   const [rangeFeedback, setRangeFeedback] = useState<string | null>(null);
+  const [missingMenuOpen, setMissingMenuOpen] = useState(false);
 
   const exportRef = useRef<HTMLDivElement>(null);
   const colorMenuRef = useRef<HTMLDivElement>(null);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const rangeMenuRef = useRef<HTMLDivElement>(null);
+  const missingMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -142,6 +158,9 @@ export function Toolbar({
       }
       if (rangeMenuRef.current && !rangeMenuRef.current.contains(e.target as Node)) {
         setRangeMenuOpen(false);
+      }
+      if (missingMenuRef.current && !missingMenuRef.current.contains(e.target as Node)) {
+        setMissingMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', onDocClick);
@@ -672,53 +691,178 @@ export function Toolbar({
           })}
         </div>
 
-        {/* Missing Headset Highlight / Filter toggle + live count badge + Select Missing */}
+        {/* Missing Peripherals Highlight / Filter popover + live count badge + Select Missing */}
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={onToggleMissingHeadset}
-            aria-pressed={missingHeadsetOnly}
-            title={
-              missingHeadsetOnly
-                ? 'Show all desks normally'
-                : `Highlight the ${missingHeadsetCount} workstation${missingHeadsetCount === 1 ? '' : 's'} on ${activeFloorName} without a headset serial`
-            }
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              missingHeadsetOnly
-                ? 'bg-rose-600 text-white border-rose-700 shadow-xs hover:bg-rose-700'
-                : displayMode === 'headset' && missingHeadsetCount > 0
-                  ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <AlertTriangle
-              className={`w-3.5 h-3.5 shrink-0 ${
-                missingHeadsetOnly
-                  ? 'text-white'
-                  : missingHeadsetCount > 0
-                    ? 'text-rose-500'
-                    : 'text-emerald-500'
-              }`}
-            />
-            <span>Missing Headset</span>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono font-semibold leading-none tabular-nums ${
-                missingHeadsetOnly
-                  ? 'bg-white/20 text-white'
-                  : missingHeadsetCount > 0
-                    ? 'bg-rose-100 text-rose-700'
-                    : 'bg-emerald-100 text-emerald-700'
-              }`}
-            >
-              Missing: {missingHeadsetCount}
-            </span>
-          </button>
-
-          {missingHeadsetOnly && missingHeadsetCount > 0 && (
+          <div ref={missingMenuRef} className="relative">
             <button
               type="button"
-              onClick={onSelectMissingHeadsets}
-              title={`Add all ${missingHeadsetCount} missing-headset workstations on ${activeFloorName} to your selection for bulk editing or export`}
+              onClick={() => setMissingMenuOpen((o) => !o)}
+              aria-expanded={missingMenuOpen}
+              title={`Filter workstations on ${activeFloorName} missing selected peripherals`}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                missingPeripheralActive
+                  ? 'bg-rose-600 text-white border-rose-700 shadow-xs hover:bg-rose-700'
+                  : displayMode === 'headset' && missingPeripheralCount > 0
+                    ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <AlertTriangle
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  missingPeripheralActive
+                    ? 'text-white'
+                    : missingPeripheralCount > 0
+                      ? 'text-rose-500'
+                      : 'text-emerald-500'
+                }`}
+              />
+              <span>
+                {matchAllPeripherals
+                  ? 'Missing: All'
+                  : selectedPeripherals.length === 1
+                    ? `Missing ${
+                        PERIPHERAL_FILTER_OPTIONS.find((o) => o.key === selectedPeripherals[0])
+                          ?.label || 'Peripheral'
+                      }`
+                    : 'Missing Peripherals'}
+              </span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono font-semibold leading-none tabular-nums ${
+                  missingPeripheralActive
+                    ? 'bg-white/20 text-white'
+                    : missingPeripheralCount > 0
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-emerald-100 text-emerald-700'
+                }`}
+              >
+                {missingPeripheralCount}
+              </span>
+              <ChevronDown
+                className={`w-3 h-3 shrink-0 ${
+                  missingPeripheralActive ? 'text-white/80' : 'text-slate-400'
+                }`}
+              />
+            </button>
+
+            {missingMenuOpen && (
+              <div
+                role="dialog"
+                aria-label="Missing peripherals filter"
+                className="absolute left-0 mt-1.5 w-72 bg-white border border-slate-200 rounded-xl shadow-xl p-3 z-50 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900">
+                      Missing Peripherals ({activeFloorName})
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {matchAllPeripherals
+                        ? 'Matches desks missing ALL 4 peripherals'
+                        : 'Matches desks missing ANY checked peripheral'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMissingMenuOpen(false)}
+                    aria-label="Close missing peripherals menu"
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  {PERIPHERAL_FILTER_OPTIONS.map((opt) => {
+                    const checked = selectedPeripherals.includes(opt.key);
+                    const count = peripheralCounts[opt.key];
+                    return (
+                      <label
+                        key={opt.key}
+                        className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-slate-50 cursor-pointer select-none"
+                      >
+                        <span className="inline-flex items-center gap-2 text-xs font-medium text-slate-800">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => onTogglePeripheralKey(opt.key)}
+                            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                          />
+                          {opt.label}
+                        </span>
+                        <span
+                          className={`text-[10.5px] font-mono tabular-nums px-1.5 py-0.5 rounded ${
+                            count > 0
+                              ? 'bg-rose-50 text-rose-700'
+                              : 'bg-emerald-50 text-emerald-700'
+                          }`}
+                        >
+                          {count}
+                        </span>
+                      </label>
+                    );
+                  })}
+
+                  <div className="my-1 border-t border-slate-100" />
+
+                  <label className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 cursor-pointer select-none">
+                    <span className="inline-flex items-center gap-2 text-xs font-semibold text-slate-900">
+                      <input
+                        type="checkbox"
+                        checked={matchAllPeripherals}
+                        onChange={onToggleMatchAllPeripherals}
+                        className="rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                      />
+                      All Peripherals (missing all)
+                    </span>
+                  </label>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearMissingPeripheralFilter();
+                      setMissingMenuOpen(false);
+                    }}
+                    className="px-2 py-1 text-xs font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={selectedPeripherals.length === 0}
+                      onClick={onToggleMissingFilterActive}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors cursor-pointer disabled:opacity-40 ${
+                        missingPeripheralActive
+                          ? 'bg-rose-600 text-white border-rose-700 hover:bg-rose-700'
+                          : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+                      }`}
+                    >
+                      {missingPeripheralActive ? 'Highlighting On' : 'Highlight Gaps'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={missingPeripheralCount === 0}
+                      onClick={() => {
+                        onSelectMissingPeripherals();
+                        setMissingMenuOpen(false);
+                      }}
+                      className="px-2.5 py-1 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md disabled:opacity-40 cursor-pointer"
+                    >
+                      Select ({missingPeripheralCount})
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {missingPeripheralActive && missingPeripheralCount > 0 && (
+            <button
+              type="button"
+              onClick={onSelectMissingPeripherals}
+              title={`Add all ${missingPeripheralCount} matching workstations on ${activeFloorName} to your selection for bulk editing or export`}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <CheckSquare className="w-3.5 h-3.5" />

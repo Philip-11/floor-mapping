@@ -26,10 +26,13 @@ import {
   type DisplayMode,
   type FloorCell,
   type FloorPlan,
+  type PeripheralFilterKey,
   type RawFloorLayer,
   type StatusFilter,
   type WorkstationEditRecord,
+  cellMatchesMissingPeripheralFilter,
   clampString,
+  getMissingPeripheralsForCell,
   getStationTypeLabel,
   isWorkstationStationType,
   looksLikeSerialNumber,
@@ -75,18 +78,30 @@ import {
 
 const EMPTY_LAYER: RawFloorLayer = { rows: [], rowCount: 0, colCount: 0 };
 const HIDDEN_PRESET_MODELS_KEY = 'floorgrid-hidden-preset-models';
+const CUSTOM_HEADSET_MODELS_KEY = 'floorgrid-custom-headset-models';
 
-function readHiddenPresetModels(): string[] {
+function readStoredModelList(storageKey: string, lowercase = false): string[] {
   try {
-    const raw = window.localStorage.getItem(HIDDEN_PRESET_MODELS_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase())
+      ? parsed
+          .filter((v): v is string => typeof v === 'string')
+          .map((v) => (lowercase ? v.trim().toLowerCase() : v.trim()))
+          .filter(Boolean)
       : [];
   } catch {
     return [];
   }
+}
+
+function readHiddenPresetModels(): string[] {
+  return readStoredModelList(HIDDEN_PRESET_MODELS_KEY, true);
+}
+
+function readCustomHeadsetModels(): string[] {
+  return readStoredModelList(CUSTOM_HEADSET_MODELS_KEY, false);
 }
 
 function parsePortPrefixAndNumber(raw: string): { prefix: string; num: number } | null {
@@ -218,7 +233,11 @@ export default function App() {
 
   // View controls
   const [displayMode, setDisplayMode] = useState<DisplayMode>('both');
-  const [missingHeadsetOnly, setMissingHeadsetOnly] = useState(false);
+  const [missingPeripheralActive, setMissingPeripheralActive] = useState(false);
+  const [selectedPeripherals, setSelectedPeripherals] = useState<PeripheralFilterKey[]>([
+    'headset',
+  ]);
+  const [matchAllPeripherals, setMatchAllPeripherals] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [zoneFilter, setZoneFilter] = useState('');
@@ -242,6 +261,9 @@ export default function App() {
   const [manageModelsOpen, setManageModelsOpen] = useState(false);
   const [hiddenPresetModels, setHiddenPresetModels] = useState<string[]>(() =>
     readHiddenPresetModels()
+  );
+  const [customHeadsetModels, setCustomHeadsetModels] = useState<string[]>(() =>
+    readCustomHeadsetModels()
   );
   const [lastBulkUndo, setLastBulkUndo] = useState<BulkUndoSnapshot | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
@@ -314,7 +336,7 @@ export default function App() {
         setLastBulkUndo(null);
         setZoneFilter('');
         setSearchQuery('');
-        setMissingHeadsetOnly(false);
+        setMissingPeripheralActive(false);
         setSyncLabel('Signed out');
         setCloudError(null);
       }
@@ -560,11 +582,22 @@ export default function App() {
   const headsetModelEntries = useMemo<HeadsetModelEntry[]>(() => {
     const presetLowerSet = new Set(PRESET_HEADSET_MODELS.map((p) => p.toLowerCase()));
     const byExact = new Map<string, { count: number; floors: Set<string>; isPreset: boolean }>();
+    const seenLower = new Set<string>();
 
     for (const preset of PRESET_HEADSET_MODELS) {
-      if (!hiddenPresetSet.has(preset.toLowerCase())) {
+      const lower = preset.toLowerCase();
+      if (!hiddenPresetSet.has(lower)) {
         byExact.set(preset, { count: 0, floors: new Set(), isPreset: true });
+        seenLower.add(lower);
       }
+    }
+
+    for (const custom of customHeadsetModels) {
+      const trimmed = custom.trim();
+      const lower = trimmed.toLowerCase();
+      if (!trimmed || seenLower.has(lower)) continue;
+      byExact.set(trimmed, { count: 0, floors: new Set(), isPreset: false });
+      seenLower.add(lower);
     }
 
     floors.forEach((fp) => {
@@ -602,7 +635,7 @@ export default function App() {
     });
 
     return entries;
-  }, [floors, hiddenPresetSet]);
+  }, [floors, hiddenPresetSet, customHeadsetModels]);
 
   // Grouped selection across all affected floors (for SelectionBar, BulkEditDrawer, and atomic floor batches)
   const { affectedFloorSummaries, bulkZones, bulkHeadsetModels } = useMemo(() => {
@@ -629,6 +662,15 @@ export default function App() {
     }
     const extraModels: string[] = [];
 
+    for (const custom of customHeadsetModels) {
+      const trimmed = custom.trim();
+      const lower = trimmed.toLowerCase();
+      if (trimmed && !seenModels.has(lower)) {
+        seenModels.add(lower);
+        extraModels.push(trimmed);
+      }
+    }
+
     floors.forEach((fp) => {
       const count = countsByFloor.get(fp.id);
       if (!count) return;
@@ -653,7 +695,7 @@ export default function App() {
       bulkZones: Array.from(zoneSet).sort((a, b) => a.localeCompare(b)),
       bulkHeadsetModels: models,
     };
-  }, [selectedIds, floors, hiddenPresetSet]);
+  }, [selectedIds, floors, hiddenPresetSet, customHeadsetModels]);
 
   const floorHeadsetModels = useMemo(() => {
     const seen = new Set<string>();
@@ -666,8 +708,16 @@ export default function App() {
         out.push(preset);
       }
     }
+    const extras: string[] = [];
+    for (const custom of customHeadsetModels) {
+      const trimmed = custom.trim();
+      const lower = trimmed.toLowerCase();
+      if (trimmed && !seen.has(lower)) {
+        seen.add(lower);
+        extras.push(trimmed);
+      }
+    }
     if (activeFloor) {
-      const extras: string[] = [];
       activeFloor.cells.forEach((cell) => {
         if (cell.kind !== 'workstation' || !cell.headsetModel) return;
         const trimmed = cell.headsetModel.trim();
@@ -677,11 +727,11 @@ export default function App() {
           extras.push(trimmed);
         }
       });
-      extras.sort((a, b) => a.localeCompare(b));
-      out.push(...extras);
     }
+    extras.sort((a, b) => a.localeCompare(b));
+    out.push(...extras);
     return out;
-  }, [activeFloor, hiddenPresetSet]);
+  }, [activeFloor, hiddenPresetSet, customHeadsetModels]);
 
   // Reset zone filter & search match cursor when switching floors
   const handleSelectFloor = useCallback((id: string) => {
@@ -691,19 +741,37 @@ export default function App() {
     setActiveMatchIndex(0);
   }, []);
 
-  // Live list of Agent/Support workstations on the active floor missing a headsetSerial
-  const missingHeadsetKeys = useMemo(() => {
-    if (!activeFloor) return [] as string[];
+  // Live missing-peripheral counts and matched workstation keys on the active floor
+  const { peripheralCounts, missingPeripheralKeys } = useMemo(() => {
+    const counts: Record<PeripheralFilterKey, number> = {
+      headset: 0,
+      monitor: 0,
+      mouse: 0,
+      keyboard: 0,
+    };
     const keys: string[] = [];
+    if (!activeFloor) {
+      return { peripheralCounts: counts, missingPeripheralKeys: keys };
+    }
+
     activeFloor.cells.forEach((cell) => {
-      if (cell.kind !== 'workstation') return;
-      if (!isWorkstationStationType(cell.stationType)) return;
-      if (!(cell.assets.headset.serial || '').trim()) {
+      if (cell.kind !== 'workstation' || !isWorkstationStationType(cell.stationType)) return;
+      const missing = getMissingPeripheralsForCell(cell);
+      for (const k of missing) {
+        counts[k]++;
+      }
+      if (cellMatchesMissingPeripheralFilter(cell, selectedPeripherals, matchAllPeripherals)) {
         keys.push(cell.key);
       }
     });
-    return keys;
-  }, [activeFloor]);
+
+    return { peripheralCounts: counts, missingPeripheralKeys: keys };
+  }, [activeFloor, selectedPeripherals, matchAllPeripherals]);
+
+  const missingPeripheralKeySet = useMemo(
+    () => new Set(missingPeripheralKeys),
+    [missingPeripheralKeys]
+  );
 
   // Search matches across port number, PC name, zone, station type, notes, and all 6 asset serials/tags
   const { searchMatchKeys, searchBreakdown } = useMemo(() => {
@@ -738,7 +806,7 @@ export default function App() {
               : isWsType && cell.status === statusFilter);
       if (!matchesStatus) return;
       if (zoneFilter && cell.zone !== zoneFilter) return;
-      if (missingHeadsetOnly && (!isWsType || (cell.assets.headset.serial || '').trim().length > 0)) {
+      if (missingPeripheralActive && !missingPeripheralKeySet.has(cell.key)) {
         return;
       }
 
@@ -779,13 +847,28 @@ export default function App() {
       searchMatchKeys: matches.map((m) => m.cell.key),
       searchBreakdown: breakdown,
     };
-  }, [activeFloor, searchQuery, statusFilter, zoneFilter, missingHeadsetOnly]);
+  }, [
+    activeFloor,
+    searchQuery,
+    statusFilter,
+    zoneFilter,
+    missingPeripheralActive,
+    missingPeripheralKeySet,
+  ]);
 
   const searchMatchSet = useMemo(() => new Set(searchMatchKeys), [searchMatchKeys]);
 
   useEffect(() => {
     setActiveMatchIndex(0);
-  }, [searchQuery, activeFloorId, statusFilter, zoneFilter, missingHeadsetOnly]);
+  }, [
+    searchQuery,
+    activeFloorId,
+    statusFilter,
+    zoneFilter,
+    missingPeripheralActive,
+    selectedPeripherals,
+    matchAllPeripherals,
+  ]);
 
   const activeMatchKey =
     searchMatchKeys.length > 0
@@ -998,19 +1081,47 @@ export default function App() {
     );
   }, [activeFloor, searchMatchKeys, showToast]);
 
-  const handleSelectMissingHeadsets = useCallback(() => {
-    if (!activeFloor || missingHeadsetKeys.length === 0) return;
+  const handleTogglePeripheralKey = useCallback((key: PeripheralFilterKey) => {
+    setMatchAllPeripherals(false);
+    setSelectedPeripherals((prev) => {
+      const exists = prev.includes(key);
+      const next = exists ? prev.filter((k) => k !== key) : [...prev, key];
+      if (next.length === 0) {
+        setMissingPeripheralActive(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleMatchAllPeripherals = useCallback(() => {
+    setMatchAllPeripherals((prev) => {
+      const next = !prev;
+      if (next) {
+        setSelectedPeripherals(['headset', 'monitor', 'mouse', 'keyboard']);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleClearMissingPeripheralFilter = useCallback(() => {
+    setMissingPeripheralActive(false);
+    setMatchAllPeripherals(false);
+    setSelectedPeripherals(['headset']);
+  }, []);
+
+  const handleSelectMissingPeripherals = useCallback(() => {
+    if (!activeFloor || missingPeripheralKeys.length === 0) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      for (const key of missingHeadsetKeys) {
+      for (const key of missingPeripheralKeys) {
         next.add(makeSelectionId(activeFloor.id, key));
       }
       return next;
     });
     showToast(
-      `Selected ${missingHeadsetKeys.length} station${missingHeadsetKeys.length === 1 ? '' : 's'} missing a headset on ${activeFloor.name}`
+      `Selected ${missingPeripheralKeys.length} station${missingPeripheralKeys.length === 1 ? '' : 's'} with missing peripherals on ${activeFloor.name}`
     );
-  }, [activeFloor, missingHeadsetKeys, showToast]);
+  }, [activeFloor, missingPeripheralKeys, showToast]);
 
   const handleExportSelectedCSV = useCallback(() => {
     const items: { floorName: string; cell: FloorCell }[] = [];
@@ -1023,12 +1134,12 @@ export default function App() {
       }
     });
     if (items.length === 0) return;
-    const prefix = missingHeadsetOnly
-      ? `${activeFloor?.name || 'floor'}-missing-headsets`
+    const prefix = missingPeripheralActive
+      ? `${activeFloor?.name || 'floor'}-missing-peripherals`
       : `${activeFloor?.name || 'floor'}-selected`;
     exportSelectedCellsAsCSV(items, prefix);
     showToast(`Exported ${items.length} selected station${items.length === 1 ? '' : 's'} (CSV)`);
-  }, [selectedIds, floors, missingHeadsetOnly, activeFloor, showToast]);
+  }, [selectedIds, floors, missingPeripheralActive, activeFloor, showToast]);
 
   const handleSelectRange = useCallback(
     (params: { start: string; end: string; prefix?: string; additive?: boolean }): number => {
@@ -1339,6 +1450,42 @@ export default function App() {
     });
   }, []);
 
+  // Persist user-added custom headset models in localStorage
+  const updateCustomModels = useCallback((updater: (prev: string[]) => string[]) => {
+    setCustomHeadsetModels((prev) => {
+      const next = updater(prev);
+      try {
+        window.localStorage.setItem(CUSTOM_HEADSET_MODELS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Add a new headset model so it appears immediately across drawers & dropdowns
+  const handleAddHeadsetModel = useCallback(
+    (rawModel: string) => {
+      const trimmed = clampString(rawModel, VALIDATION_LIMITS.headsetModelMaxLength);
+      if (!trimmed) return;
+      const lower = trimmed.toLowerCase();
+      const presetLowerSet = new Set(PRESET_HEADSET_MODELS.map((p) => p.toLowerCase()));
+
+      updateHiddenPresets((set) => {
+        set.delete(lower);
+        return set;
+      });
+
+      if (!presetLowerSet.has(lower)) {
+        updateCustomModels((prev) =>
+          prev.some((m) => m.toLowerCase() === lower) ? prev : [...prev, trimmed]
+        );
+      }
+      showToast(`Added headset model "${trimmed}"`);
+    },
+    [updateHiddenPresets, updateCustomModels, showToast]
+  );
+
   // Rename or merge a headset model across ALL shared floors (one Firestore batch per floor + Undo)
   const handleRenameHeadsetModel = useCallback(
     async (oldModel: string, newModel: string) => {
@@ -1371,6 +1518,18 @@ export default function App() {
         return set;
       });
 
+      updateCustomModels((prev) => {
+        const filtered = prev.filter(
+          (m) =>
+            m.toLowerCase() !== oldModel.toLowerCase() &&
+            m.toLowerCase() !== trimmedNew.toLowerCase()
+        );
+        if (!presetLowerSet.has(trimmedNew.toLowerCase())) {
+          filtered.push(trimmedNew);
+        }
+        return filtered;
+      });
+
       if (affectedCount === 0) {
         showToast(`Renamed headset model "${oldModel}" → "${trimmedNew}"`);
         return;
@@ -1383,7 +1542,7 @@ export default function App() {
         description: `Renamed headset model "${oldModel}" → "${trimmedNew}"`,
       });
     },
-    [floors, updateHiddenPresets, executePartialBulkPatch, showToast]
+    [floors, updateHiddenPresets, updateCustomModels, executePartialBulkPatch, showToast]
   );
 
   // Delete a headset model and clear it from all affected stations across ALL shared floors (Undo supported)
@@ -1413,6 +1572,9 @@ export default function App() {
           return set;
         });
       }
+      updateCustomModels((prev) =>
+        prev.filter((m) => m.toLowerCase() !== model.toLowerCase())
+      );
 
       if (affectedCount === 0) {
         showToast(`Removed "${model}" from headset model list`);
@@ -1426,7 +1588,7 @@ export default function App() {
         description: `Deleted headset model "${model}"`,
       });
     },
-    [floors, updateHiddenPresets, executePartialBulkPatch, showToast]
+    [floors, updateHiddenPresets, updateCustomModels, executePartialBulkPatch, showToast]
   );
 
   // Commit non-destructive coordinate-free headset map import updates to shared workspace
@@ -1731,10 +1893,16 @@ export default function App() {
             onUndoLastBulk={handleUndoLastBulk}
             displayMode={displayMode}
             onDisplayModeChange={setDisplayMode}
-            missingHeadsetOnly={missingHeadsetOnly}
-            missingHeadsetCount={missingHeadsetKeys.length}
-            onToggleMissingHeadset={() => setMissingHeadsetOnly((v) => !v)}
-            onSelectMissingHeadsets={handleSelectMissingHeadsets}
+            missingPeripheralActive={missingPeripheralActive}
+            selectedPeripherals={selectedPeripherals}
+            matchAllPeripherals={matchAllPeripherals}
+            missingPeripheralCount={missingPeripheralKeys.length}
+            peripheralCounts={peripheralCounts}
+            onToggleMissingFilterActive={() => setMissingPeripheralActive((v) => !v)}
+            onTogglePeripheralKey={handleTogglePeripheralKey}
+            onToggleMatchAllPeripherals={handleToggleMatchAllPeripherals}
+            onClearMissingPeripheralFilter={handleClearMissingPeripheralFilter}
+            onSelectMissingPeripherals={handleSelectMissingPeripherals}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             zoneFilter={zoneFilter}
@@ -1770,7 +1938,8 @@ export default function App() {
           selectedCellKey={selectedCellKey}
           selectMode={selectMode}
           selectedKeysForFloor={selectedKeysForActiveFloor}
-          missingHeadsetOnly={missingHeadsetOnly}
+          missingPeripheralActive={missingPeripheralActive}
+          missingPeripheralKeys={missingPeripheralKeySet}
           zoom={zoom}
           onZoomChange={setZoom}
           onSelectCell={handleSelectCell}
@@ -1900,6 +2069,7 @@ export default function App() {
         open={manageModelsOpen}
         models={headsetModelEntries}
         onClose={() => setManageModelsOpen(false)}
+        onAddModel={handleAddHeadsetModel}
         onRenameModel={handleRenameHeadsetModel}
         onDeleteModel={handleDeleteHeadsetModel}
       />

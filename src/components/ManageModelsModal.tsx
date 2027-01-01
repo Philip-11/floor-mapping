@@ -4,6 +4,7 @@ import {
   Check,
   Headphones,
   Pencil,
+  Plus,
   Trash2,
   X,
 } from 'lucide-react';
@@ -24,6 +25,7 @@ interface ManageModelsModalProps {
   open: boolean;
   models: HeadsetModelEntry[];
   onClose: () => void;
+  onAddModel: (newModel: string) => void | Promise<void>;
   onRenameModel: (oldModel: string, newModel: string) => Promise<void>;
   onDeleteModel: (model: string) => Promise<void>;
 }
@@ -32,9 +34,12 @@ export function ManageModelsModal({
   open,
   models,
   onClose,
+  onAddModel,
   onRenameModel,
   onDeleteModel,
 }: ManageModelsModalProps) {
+  const [newModelName, setNewModelName] = useState('');
+  const [addConfirmedSerial, setAddConfirmedSerial] = useState(false);
   const [editingModel, setEditingModel] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
   const [confirmDeleteModel, setConfirmDeleteModel] = useState<string | null>(null);
@@ -44,6 +49,8 @@ export function ManageModelsModal({
   if (!open) return null;
 
   const resetState = () => {
+    setNewModelName('');
+    setAddConfirmedSerial(false);
     setEditingModel(null);
     setDraftName('');
     setConfirmDeleteModel(null);
@@ -100,6 +107,42 @@ export function ManageModelsModal({
     }
   };
 
+  const submitAddModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = clampString(newModelName, VALIDATION_LIMITS.headsetModelMaxLength);
+    if (!trimmed) {
+      setError('Enter a headset model name to add.');
+      return;
+    }
+    const existing = models.find((m) => m.model.toLowerCase() === trimmed.toLowerCase());
+    if (existing) {
+      setError(`"${existing.model}" already exists in the headset model list.`);
+      return;
+    }
+    if (looksLikeSerialNumber(trimmed) && !addConfirmedSerial) {
+      setAddConfirmedSerial(true);
+      setError('');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await onAddModel(trimmed);
+      setNewModelName('');
+      setAddConfirmedSerial(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add headset model.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const trimmedNewModel = clampString(newModelName, VALIDATION_LIMITS.headsetModelMaxLength);
+  const newModelDuplicate = trimmedNewModel
+    ? models.find((m) => m.model.toLowerCase() === trimmedNewModel.toLowerCase())
+    : undefined;
+  const newModelLooksLikeSerial = Boolean(trimmedNewModel && looksLikeSerialNumber(trimmedNewModel));
+
   const flaggedCount = models.filter((m) => looksLikeSerialNumber(m.model)).length;
 
   return (
@@ -137,6 +180,64 @@ export function ManageModelsModal({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {/* Add Model form */}
+        <form
+          onSubmit={submitAddModel}
+          className="px-6 pt-4 pb-3 border-b border-slate-100 bg-slate-50/70 space-y-2 shrink-0"
+        >
+          <label
+            htmlFor="add-headset-model-input"
+            className="block text-[11px] font-semibold text-slate-600 uppercase tracking-wide"
+          >
+            Add Model
+          </label>
+          <div className="flex items-center gap-2">
+            <input
+              id="add-headset-model-input"
+              type="text"
+              disabled={busy}
+              value={newModelName}
+              onChange={(e) => {
+                setNewModelName(
+                  e.target.value.slice(0, VALIDATION_LIMITS.headsetModelMaxLength)
+                );
+                setAddConfirmedSerial(false);
+                setError('');
+              }}
+              placeholder="e.g. Blackwire 3220, Jabra Evolve2"
+              className="flex-1 min-w-0 px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/15"
+            />
+            <button
+              type="submit"
+              disabled={busy || !trimmedNewModel || Boolean(newModelDuplicate)}
+              className={`inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                newModelLooksLikeSerial && addConfirmedSerial
+                  ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                  : 'bg-slate-900 hover:bg-slate-800 text-white'
+              }`}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {newModelLooksLikeSerial && addConfirmedSerial ? 'Add Anyway' : 'Add Model'}
+            </button>
+          </div>
+          {newModelDuplicate && (
+            <p className="text-[11px] text-rose-600">
+              Duplicate: <strong>{newModelDuplicate.model}</strong> is already in the list.
+            </p>
+          )}
+          {!newModelDuplicate && newModelLooksLikeSerial && (
+            <p className="flex items-start gap-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+              <span>
+                This looks like a numeric serial number (8+ digits), not a headset model name.
+                {addConfirmedSerial
+                  ? ' Click "Add Anyway" to save it anyway.'
+                  : ' Double-check before adding.'}
+              </span>
+            </p>
+          )}
+        </form>
 
         {/* Warning banner when pure numeric serial-like models are detected */}
         {flaggedCount > 0 && (
