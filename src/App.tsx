@@ -45,6 +45,7 @@ import {
   cloneAssets,
   exportFloorAsCSV,
   exportFloorAsStyledXLSX,
+  exportSelectedCellsAsCSV,
   importWorkbookFiles,
   loadBundledFloor,
   parseBulkAssetFile,
@@ -217,6 +218,7 @@ export default function App() {
 
   // View controls
   const [displayMode, setDisplayMode] = useState<DisplayMode>('both');
+  const [missingHeadsetOnly, setMissingHeadsetOnly] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [zoneFilter, setZoneFilter] = useState('');
@@ -312,6 +314,7 @@ export default function App() {
         setLastBulkUndo(null);
         setZoneFilter('');
         setSearchQuery('');
+        setMissingHeadsetOnly(false);
         setSyncLabel('Signed out');
         setCloudError(null);
       }
@@ -688,6 +691,20 @@ export default function App() {
     setActiveMatchIndex(0);
   }, []);
 
+  // Live list of Agent/Support workstations on the active floor missing a headsetSerial
+  const missingHeadsetKeys = useMemo(() => {
+    if (!activeFloor) return [] as string[];
+    const keys: string[] = [];
+    activeFloor.cells.forEach((cell) => {
+      if (cell.kind !== 'workstation') return;
+      if (!isWorkstationStationType(cell.stationType)) return;
+      if (!(cell.assets.headset.serial || '').trim()) {
+        keys.push(cell.key);
+      }
+    });
+    return keys;
+  }, [activeFloor]);
+
   // Search matches across port number, PC name, zone, station type, notes, and all 6 asset serials/tags
   const { searchMatchKeys, searchBreakdown } = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -721,6 +738,9 @@ export default function App() {
               : isWsType && cell.status === statusFilter);
       if (!matchesStatus) return;
       if (zoneFilter && cell.zone !== zoneFilter) return;
+      if (missingHeadsetOnly && (!isWsType || (cell.assets.headset.serial || '').trim().length > 0)) {
+        return;
+      }
 
       const haystacks: string[] = [
         cell.portNumber,
@@ -759,13 +779,13 @@ export default function App() {
       searchMatchKeys: matches.map((m) => m.cell.key),
       searchBreakdown: breakdown,
     };
-  }, [activeFloor, searchQuery, statusFilter, zoneFilter]);
+  }, [activeFloor, searchQuery, statusFilter, zoneFilter, missingHeadsetOnly]);
 
   const searchMatchSet = useMemo(() => new Set(searchMatchKeys), [searchMatchKeys]);
 
   useEffect(() => {
     setActiveMatchIndex(0);
-  }, [searchQuery, activeFloorId, statusFilter, zoneFilter]);
+  }, [searchQuery, activeFloorId, statusFilter, zoneFilter, missingHeadsetOnly]);
 
   const activeMatchKey =
     searchMatchKeys.length > 0
@@ -977,6 +997,38 @@ export default function App() {
       `Added ${searchMatchKeys.length} search match${searchMatchKeys.length === 1 ? '' : 'es'} to selection`
     );
   }, [activeFloor, searchMatchKeys, showToast]);
+
+  const handleSelectMissingHeadsets = useCallback(() => {
+    if (!activeFloor || missingHeadsetKeys.length === 0) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const key of missingHeadsetKeys) {
+        next.add(makeSelectionId(activeFloor.id, key));
+      }
+      return next;
+    });
+    showToast(
+      `Selected ${missingHeadsetKeys.length} station${missingHeadsetKeys.length === 1 ? '' : 's'} missing a headset on ${activeFloor.name}`
+    );
+  }, [activeFloor, missingHeadsetKeys, showToast]);
+
+  const handleExportSelectedCSV = useCallback(() => {
+    const items: { floorName: string; cell: FloorCell }[] = [];
+    selectedIds.forEach((id) => {
+      const { floorId, cellKey } = parseSelectionId(id);
+      const fp = floors.find((f) => f.id === floorId);
+      const cell = fp?.cells.get(cellKey);
+      if (fp && cell && cell.kind === 'workstation') {
+        items.push({ floorName: fp.name, cell });
+      }
+    });
+    if (items.length === 0) return;
+    const prefix = missingHeadsetOnly
+      ? `${activeFloor?.name || 'floor'}-missing-headsets`
+      : `${activeFloor?.name || 'floor'}-selected`;
+    exportSelectedCellsAsCSV(items, prefix);
+    showToast(`Exported ${items.length} selected station${items.length === 1 ? '' : 's'} (CSV)`);
+  }, [selectedIds, floors, missingHeadsetOnly, activeFloor, showToast]);
 
   const handleSelectRange = useCallback(
     (params: { start: string; end: string; prefix?: string; additive?: boolean }): number => {
@@ -1679,6 +1731,10 @@ export default function App() {
             onUndoLastBulk={handleUndoLastBulk}
             displayMode={displayMode}
             onDisplayModeChange={setDisplayMode}
+            missingHeadsetOnly={missingHeadsetOnly}
+            missingHeadsetCount={missingHeadsetKeys.length}
+            onToggleMissingHeadset={() => setMissingHeadsetOnly((v) => !v)}
+            onSelectMissingHeadsets={handleSelectMissingHeadsets}
             statusFilter={statusFilter}
             onStatusFilterChange={setStatusFilter}
             zoneFilter={zoneFilter}
@@ -1714,6 +1770,7 @@ export default function App() {
           selectedCellKey={selectedCellKey}
           selectMode={selectMode}
           selectedKeysForFloor={selectedKeysForActiveFloor}
+          missingHeadsetOnly={missingHeadsetOnly}
           zoom={zoom}
           onZoomChange={setZoom}
           onSelectCell={handleSelectCell}
@@ -1824,6 +1881,7 @@ export default function App() {
         floorCount={affectedFloorSummaries.length}
         selectMode={selectMode}
         onEditSelected={() => setBulkDrawerOpen(true)}
+        onExportSelected={handleExportSelectedCSV}
         onClearSelection={() => setSelectedIds(new Set())}
       />
 

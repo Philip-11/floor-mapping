@@ -1,10 +1,11 @@
-import { CheckSquare, Edit3, X } from 'lucide-react';
+import { CheckSquare, Download, Edit3, X } from 'lucide-react';
 
 interface SelectionBarProps {
   selectedCount: number;
   floorCount: number;
   selectMode: boolean;
   onEditSelected: () => void;
+  onExportSelected?: () => void;
   onClearSelection: () => void;
 }
 
@@ -13,6 +14,7 @@ export function SelectionBar({
   floorCount,
   selectMode,
   onEditSelected,
+  onExportSelected,
   onClearSelection,
 }: SelectionBarProps) {
   if (selectedCount === 0) return null;
@@ -49,6 +51,17 @@ export function SelectionBar({
           <X className="w-3.5 h-3.5" />
           Clear
         </button>
+        {onExportSelected && (
+          <button
+            type="button"
+            onClick={onExportSelected}
+            title="Export selected stations as CSV"
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export
+          </button>
+        )}
         <button
           type="button"
           onClick={onEditSelected}

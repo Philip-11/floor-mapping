@@ -1959,7 +1959,7 @@ export async function exportFloorAsStyledXLSX(
   });
 
   const colWidth = displayMode === 'port' ? 13 : 18;
-  const rowHeight = displayMode === 'both' ? 30 : 20;
+  const rowHeight = displayMode === 'headset' ? 42 : displayMode === 'both' ? 30 : 20;
 
   for (let c = 1; c <= floor.colCount; c++) {
     ws.getColumn(c).width = colWidth;
@@ -1994,15 +1994,27 @@ export async function exportFloorAsStyledXLSX(
     if (cell.kind === 'workstation') {
       const isNonWorkstation = !isWorkstationStationType(cell.stationType);
       const fallbackTag = cell.notes || getStationTypeShortLabel(cell.stationType);
+      const headsetSerial = (cell.assets.headset.serial || '').trim();
+      const headsetModelText = (cell.headsetModel || '').trim();
+      const headsetLines = [
+        cell.portNumber || '—',
+        headsetSerial || (isNonWorkstation ? fallbackTag : 'No HS'),
+        ...(headsetModelText ? [headsetModelText] : []),
+      ];
       const text =
         displayMode === 'port'
           ? cell.portNumber || cell.pcName || (isNonWorkstation ? fallbackTag : '')
           : displayMode === 'pc'
             ? cell.pcName || (isNonWorkstation ? fallbackTag : cell.portNumber) || ''
-            : isNonWorkstation
-              ? [cell.portNumber || '—', cell.pcName || fallbackTag].join('\n')
-              : [cell.portNumber || '—', cell.pcName || 'Vacant'].join('\n');
+            : displayMode === 'headset'
+              ? headsetLines.join('\n')
+              : isNonWorkstation
+                ? [cell.portNumber || '—', cell.pcName || fallbackTag].join('\n')
+                : [cell.portNumber || '—', cell.pcName || 'Vacant'].join('\n');
       exCell.value = text;
+      if (displayMode === 'headset') {
+        exCell.numFmt = '@';
+      }
 
       const customHex = normalizeHexColor(cell.customColor);
       let fillHex: string;
@@ -2031,7 +2043,7 @@ export async function exportFloorAsStyledXLSX(
       };
       exCell.font = {
         name: 'Calibri',
-        size: displayMode === 'both' ? 8 : 9,
+        size: displayMode === 'both' || displayMode === 'headset' ? 8 : 9,
         bold: true,
         color: { argb: fontHex },
       };
@@ -2287,4 +2299,69 @@ export function exportFloorAsXLSX(floor: FloorPlan): void {
   XLSX.utils.book_append_sheet(wb, pcWs, 'PC Name Grid');
 
   XLSX.writeFile(wb, `${sanitizeId(floor.name)}-floor-plan.xlsx`);
+}
+
+export function exportSelectedCellsAsCSV(
+  items: { floorName: string; cell: FloorCell }[],
+  filenamePrefix = 'selected-stations'
+): void {
+  const escapeCsv = (val: string) => {
+    const str = String(val ?? '');
+    if (str.includes('"') || str.includes(',') || str.includes('\n')) {
+      return `"${str.replace(/"/g, '""')}"`;
+    }
+    return str;
+  };
+
+  const headers = [
+    'floor',
+    'row',
+    'col',
+    'port_number',
+    'pc_name',
+    'station_type',
+    'status',
+    'zone',
+    'headset_serial',
+    'headset_model',
+    'headset_tag',
+    'notes',
+  ];
+
+  const lines = [headers.join(',')];
+  const sorted = [...items].sort(
+    (a, b) =>
+      a.floorName.localeCompare(b.floorName) ||
+      a.cell.row - b.cell.row ||
+      a.cell.col - b.cell.col
+  );
+
+  for (const { floorName, cell } of sorted) {
+    lines.push(
+      [
+        escapeCsv(floorName),
+        String(cell.row + 1),
+        String(cell.col + 1),
+        escapeCsv(cell.portNumber),
+        escapeCsv(cell.pcName),
+        escapeCsv(cell.stationType),
+        escapeCsv(cell.status),
+        escapeCsv(cell.zone),
+        escapeCsv(cell.assets.headset.serial),
+        escapeCsv(cell.headsetModel || ''),
+        escapeCsv(cell.assets.headset.tag),
+        escapeCsv(cell.notes),
+      ].join(',')
+    );
+  }
+
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${sanitizeId(filenamePrefix)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }

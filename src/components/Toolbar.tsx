@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BoxSelect,
   CheckSquare,
   ChevronDown,
@@ -56,6 +57,10 @@ interface ToolbarProps {
   onUndoLastBulk?: () => void;
   displayMode: DisplayMode;
   onDisplayModeChange: (mode: DisplayMode) => void;
+  missingHeadsetOnly: boolean;
+  missingHeadsetCount: number;
+  onToggleMissingHeadset: () => void;
+  onSelectMissingHeadsets: () => void;
   statusFilter: StatusFilter;
   onStatusFilterChange: (status: StatusFilter) => void;
   zoneFilter: string;
@@ -90,6 +95,10 @@ export function Toolbar({
   onUndoLastBulk,
   displayMode,
   onDisplayModeChange,
+  missingHeadsetOnly,
+  missingHeadsetCount,
+  onToggleMissingHeadset,
+  onSelectMissingHeadsets,
   statusFilter,
   onStatusFilterChange,
   zoneFilter,
@@ -642,6 +651,7 @@ export function Toolbar({
               { id: 'port', label: 'Port' },
               { id: 'pc', label: 'PC Name' },
               { id: 'both', label: 'Both' },
+              { id: 'headset', label: 'Port + Headset' },
             ] as const
           ).map((item) => {
             const active = displayMode === item.id;
@@ -660,6 +670,61 @@ export function Toolbar({
               </button>
             );
           })}
+        </div>
+
+        {/* Missing Headset Highlight / Filter toggle + live count badge + Select Missing */}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onToggleMissingHeadset}
+            aria-pressed={missingHeadsetOnly}
+            title={
+              missingHeadsetOnly
+                ? 'Show all desks normally'
+                : `Highlight the ${missingHeadsetCount} workstation${missingHeadsetCount === 1 ? '' : 's'} on ${activeFloorName} without a headset serial`
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              missingHeadsetOnly
+                ? 'bg-rose-600 text-white border-rose-700 shadow-xs hover:bg-rose-700'
+                : displayMode === 'headset' && missingHeadsetCount > 0
+                  ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <AlertTriangle
+              className={`w-3.5 h-3.5 shrink-0 ${
+                missingHeadsetOnly
+                  ? 'text-white'
+                  : missingHeadsetCount > 0
+                    ? 'text-rose-500'
+                    : 'text-emerald-500'
+              }`}
+            />
+            <span>Missing Headset</span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono font-semibold leading-none tabular-nums ${
+                missingHeadsetOnly
+                  ? 'bg-white/20 text-white'
+                  : missingHeadsetCount > 0
+                    ? 'bg-rose-100 text-rose-700'
+                    : 'bg-emerald-100 text-emerald-700'
+              }`}
+            >
+              Missing: {missingHeadsetCount}
+            </span>
+          </button>
+
+          {missingHeadsetOnly && missingHeadsetCount > 0 && (
+            <button
+              type="button"
+              onClick={onSelectMissingHeadsets}
+              title={`Add all ${missingHeadsetCount} missing-headset workstations on ${activeFloorName} to your selection for bulk editing or export`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              Select Missing
+            </button>
+          )}
         </div>
       </div>
 

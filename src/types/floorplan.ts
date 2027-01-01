@@ -214,7 +214,7 @@ export interface FloorPlan {
   };
 }
 
-export type DisplayMode = 'port' | 'pc' | 'both';
+export type DisplayMode = 'port' | 'pc' | 'both' | 'headset';
 export type StatusFilter = 'all' | WorkstationStatus | 'agent' | 'support' | 'reserved';
 
 export const ASSET_FIELDS: { key: AssetFieldKey; label: string; shortLabel: string }[] = [
