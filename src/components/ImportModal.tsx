@@ -441,6 +441,39 @@ export function ImportModal({
                 </div>
               )}
 
+              {/* Flagged numeric serial-like values stripped from headsetModel */}
+              {headsetPreview.flaggedSerialModels.length > 0 && (
+                <div className="border border-amber-200 rounded-lg overflow-hidden">
+                  <div className="px-3 py-1.5 bg-amber-50 border-b border-amber-200 flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    Ignored numeric serial-like model values (
+                    {headsetPreview.flaggedSerialModels.length})
+                  </div>
+                  <p className="px-3 py-1.5 text-[11px] text-amber-800 bg-amber-50/40 border-b border-amber-100">
+                    These line-3 values are 8+ digits only and were skipped so they don&apos;t get
+                    saved as a headset model option.
+                  </p>
+                  <div className="max-h-28 overflow-y-auto divide-y divide-amber-100 bg-white">
+                    {headsetPreview.flaggedSerialModels.map((item, idx) => (
+                      <div
+                        key={`${item.portNumber}-${item.cellRef}-${idx}`}
+                        className="px-3 py-1.5 text-[11px] flex items-center justify-between gap-2"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono font-semibold text-slate-900 shrink-0">
+                            {item.portNumber}
+                          </span>
+                          <span className="font-mono text-amber-800 truncate">
+                            {item.suspiciousValue}
+                          </span>
+                        </div>
+                        <span className="font-mono text-slate-400 shrink-0">{item.cellRef}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Duplicate Ports Review List */}
               {headsetPreview.duplicates.length > 0 && (
                 <div className="border border-orange-200 rounded-lg overflow-hidden">

@@ -12,6 +12,7 @@ import {
   Printer,
   RotateCcw,
   Save,
+  Settings2,
   Tv,
   X,
 } from 'lucide-react';
@@ -47,6 +48,7 @@ interface WorkstationDrawerProps {
   headsetModels: string[];
   onClose: () => void;
   onSave: (edit: WorkstationEditRecord) => Promise<void>;
+  onOpenManageModels?: () => void;
 }
 
 function colToLetters(col: number): string {
@@ -89,6 +91,7 @@ export function WorkstationDrawer({
   headsetModels,
   onClose,
   onSave,
+  onOpenManageModels,
 }: WorkstationDrawerProps) {
   const [portNumber, setPortNumber] = useState('');
   const [pcName, setPcName] = useState('');
@@ -198,15 +201,27 @@ export function WorkstationDrawer({
         >
           Headset Model
         </label>
-        {headsetModel && (
-          <button
-            type="button"
-            onClick={() => setHeadsetModel('')}
-            className="text-[10.5px] text-slate-400 hover:text-slate-700 cursor-pointer"
-          >
-            Clear
-          </button>
-        )}
+        <div className="flex items-center gap-2.5">
+          {onOpenManageModels && (
+            <button
+              type="button"
+              onClick={onOpenManageModels}
+              className="inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
+            >
+              <Settings2 className="w-3 h-3" />
+              Manage Models
+            </button>
+          )}
+          {headsetModel && (
+            <button
+              type="button"
+              onClick={() => setHeadsetModel('')}
+              className="text-[10.5px] text-slate-400 hover:text-slate-700 cursor-pointer"
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {headsetModels.map((model) => {
@@ -475,7 +490,7 @@ export function WorkstationDrawer({
                 <input
                   type="color"
                   aria-label="Custom hex color picker"
-                  value={activeHex || '#FEF08A'}
+                  value={activeHex || '#2563EB'}
                   onChange={(e) => setCustomColor(e.target.value.toUpperCase())}
                   className="w-5 h-5 p-0 border-0 rounded cursor-pointer bg-transparent"
                 />

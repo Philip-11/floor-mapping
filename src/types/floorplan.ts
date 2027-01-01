@@ -69,17 +69,26 @@ export function getStationTypeShortLabel(type: StationType): string {
 }
 
 export const PRESET_CELL_COLORS: { hex: string; label: string }[] = [
-  { hex: '#FEF08A', label: 'Yellow' },
-  { hex: '#FED7AA', label: 'Orange' },
-  { hex: '#BAE6FD', label: 'Blue' },
-  { hex: '#DDD6FE', label: 'Purple' },
-  { hex: '#FBCFE8', label: 'Pink' },
-  { hex: '#BBF7D0', label: 'Green' },
-  { hex: '#FECDD3', label: 'Coral' },
-  { hex: '#CBD5E1', label: 'Slate' },
+  { hex: '#2563EB', label: 'Blue' },
+  { hex: '#16A34A', label: 'Green' },
+  { hex: '#D97706', label: 'Amber' },
+  { hex: '#DC2626', label: 'Red' },
+  { hex: '#7C3AED', label: 'Purple' },
+  { hex: '#0D9488', label: 'Teal' },
+  { hex: '#475569', label: 'Slate' },
+  { hex: '#EAB308', label: 'Yellow' },
 ];
 
 export const PRESET_HEADSET_MODELS: string[] = ['NC', 'Engage', 'USB'];
+
+/**
+ * Detects strings that look like pure numeric serial numbers (8+ digits only)
+ * so they are not accidentally treated as headset model names.
+ */
+export function looksLikeSerialNumber(val: string): boolean {
+  const trimmed = (val || '').trim();
+  return /^\d{8,}$/.test(trimmed);
+}
 
 export function normalizeHexColor(val: unknown): string | undefined {
   if (typeof val !== 'string') return undefined;

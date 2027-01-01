@@ -36,27 +36,27 @@ export function SummaryStrip({ floor, syncLabel }: SummaryStripProps) {
         </span>
         <span aria-hidden="true" className="text-slate-300">·</span>
         <span className="inline-flex items-center gap-1.5 tabular-nums">
-          <span className="w-2.5 h-2.5 rounded-[3px] bg-emerald-500 border border-emerald-600/40 shrink-0" />
+          <span className="w-2.5 h-2.5 rounded-[3px] bg-green-600 border border-green-700/50 shrink-0" />
           {stats.complete} complete
         </span>
         <span aria-hidden="true" className="text-slate-300">·</span>
         <span className="inline-flex items-center gap-1.5 tabular-nums">
-          <span className="w-2.5 h-2.5 rounded-[3px] bg-amber-300 border border-amber-500/40 shrink-0" />
+          <span className="w-2.5 h-2.5 rounded-[3px] bg-amber-600 border border-amber-700/50 shrink-0" />
           {stats.missing} missing peripherals
         </span>
         <span aria-hidden="true" className="text-slate-300">·</span>
         <span className="inline-flex items-center gap-1.5 tabular-nums">
-          <span className="w-2.5 h-2.5 rounded-[3px] bg-slate-200 border border-slate-300 shrink-0" />
+          <span className="w-2.5 h-2.5 rounded-[3px] bg-slate-600 border border-slate-700/50 shrink-0" />
           {stats.vacant} vacant
         </span>
         {stats.reserved > 0 && (
           <>
             <span aria-hidden="true" className="text-slate-300">·</span>
             <span
-              className="inline-flex items-center gap-1.5 text-sky-800 tabular-nums"
+              className="inline-flex items-center gap-1.5 text-blue-700 tabular-nums"
               title={`Other / Reserved ports (excluded from workstation count): ${reservedBreakdown}`}
             >
-              <span className="w-2.5 h-2.5 rounded-[3px] bg-sky-100 border border-sky-400/80 shrink-0" />
+              <span className="w-2.5 h-2.5 rounded-[3px] bg-blue-600 border border-blue-700/50 shrink-0" />
               {stats.reserved} reserved/other
             </span>
           </>

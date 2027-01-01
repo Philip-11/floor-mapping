@@ -103,7 +103,7 @@ export function Toolbar({
 }: ToolbarProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const [colorMenuOpen, setColorMenuOpen] = useState(false);
-  const [pickedHex, setPickedHex] = useState('#FEF08A');
+  const [pickedHex, setPickedHex] = useState('#2563EB');
   const [coloringBusy, setColoringBusy] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [customModel, setCustomModel] = useState('');

@@ -9,6 +9,7 @@ import {
   MapPin,
   Palette,
   RotateCcw,
+  Settings2,
   ShieldCheck,
   StickyNote,
   X,
@@ -40,6 +41,7 @@ interface BulkEditDrawerProps {
   headsetModels: string[];
   onClose: () => void;
   onApply: (patch: BulkCellPatch, enabledFields: BulkEditableField[]) => Promise<void>;
+  onOpenManageModels?: () => void;
 }
 
 export function BulkEditDrawer({
@@ -50,6 +52,7 @@ export function BulkEditDrawer({
   headsetModels,
   onClose,
   onApply,
+  onOpenManageModels,
 }: BulkEditDrawerProps) {
   const [step, setStep] = useState<'edit' | 'confirm'>('edit');
   const [saving, setSaving] = useState(false);
@@ -63,7 +66,7 @@ export function BulkEditDrawer({
 
   // Field values
   const [stationType, setStationType] = useState<StationType>('agent');
-  const [customColor, setCustomColor] = useState<string>('#FEF08A');
+  const [customColor, setCustomColor] = useState<string>('#2563EB');
   const [clearColor, setClearColor] = useState(false);
   const [zone, setZone] = useState('');
   const [clearZone, setClearZone] = useState(false);
@@ -82,7 +85,7 @@ export function BulkEditDrawer({
     setEnableHeadsetModel(false);
     setEnableNotes(false);
     setStationType('agent');
-    setCustomColor('#FEF08A');
+    setCustomColor('#2563EB');
     setClearColor(false);
     setZone('');
     setClearZone(false);
@@ -101,7 +104,7 @@ export function BulkEditDrawer({
   if (enableHeadsetModel) enabledFields.push('headsetModel');
   if (enableNotes) enabledFields.push('notes');
 
-  const activeHex = normalizeHexColor(customColor) || '#FEF08A';
+  const activeHex = normalizeHexColor(customColor) || '#2563EB';
 
   const buildPatch = (): BulkCellPatch => {
     const patch: BulkCellPatch = {};
@@ -402,16 +405,28 @@ export function BulkEditDrawer({
                   : 'border-slate-200 bg-white'
               }`}
             >
-              <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={enableHeadsetModel}
-                  onChange={(e) => setEnableHeadsetModel(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                />
-                <Headphones className="w-3.5 h-3.5 text-slate-500" />
-                <span className="text-xs font-semibold text-slate-900">Headset Model</span>
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={enableHeadsetModel}
+                    onChange={(e) => setEnableHeadsetModel(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                  />
+                  <Headphones className="w-3.5 h-3.5 text-slate-500" />
+                  <span className="text-xs font-semibold text-slate-900">Headset Model</span>
+                </label>
+                {onOpenManageModels && (
+                  <button
+                    type="button"
+                    onClick={onOpenManageModels}
+                    className="inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer shrink-0"
+                  >
+                    <Settings2 className="w-3 h-3" />
+                    Manage Models
+                  </button>
+                )}
+              </div>
 
               {enableHeadsetModel && (
                 <div className="mt-3 pl-6 space-y-2">

@@ -20,6 +20,7 @@ import {
   getStationTypeShortLabel,
   isValidStationType,
   isWorkstationStationType,
+  looksLikeSerialNumber,
   makeCellKey,
   normalizeHexColor,
   normalizeStationType,
@@ -1381,12 +1382,20 @@ export interface HeadsetImportUnmatched {
   cellRef: string;
 }
 
+export interface HeadsetImportFlaggedModel {
+  portNumber: string;
+  headsetSerial: string;
+  suspiciousValue: string;
+  cellRef: string;
+}
+
 export interface HeadsetImportPreview {
   fileName: string;
   sheetName: string;
   mode: 'multiline' | 'tabular';
   matched: HeadsetImportMatch[];
   missingModelCount: number;
+  flaggedSerialModels: HeadsetImportFlaggedModel[];
   duplicates: HeadsetImportDuplicate[];
   unmatched: HeadsetImportUnmatched[];
   skippedSingleLine: number;
@@ -1551,6 +1560,7 @@ function buildHeadsetImportPreview(params: {
   const duplicates: HeadsetImportDuplicate[] = [];
   const matched: HeadsetImportMatch[] = [];
   const unmatched: HeadsetImportUnmatched[] = [];
+  const flaggedSerialModels: HeadsetImportFlaggedModel[] = [];
   let missingModelCount = 0;
 
   occurrencesByPort.forEach((list, normalizedPort) => {
@@ -1565,9 +1575,21 @@ function buildHeadsetImportPreview(params: {
 
     // Use the latest occurrence if duplicated
     const chosen = list[list.length - 1];
+    // Safeguard: never auto-accept pure long numeric serials (8+ digits) as a headsetModel
+    let cleanModel = chosen.headsetModel;
+    if (cleanModel && looksLikeSerialNumber(cleanModel)) {
+      flaggedSerialModels.push({
+        portNumber: chosen.rawPort,
+        headsetSerial: String(chosen.headsetSerial),
+        suspiciousValue: cleanModel,
+        cellRef: chosen.cellRef,
+      });
+      cleanModel = '';
+    }
+
     const target = byPort.get(normalizedPort);
     if (target) {
-      if (!chosen.headsetModel) missingModelCount++;
+      if (!cleanModel) missingModelCount++;
       matched.push({
         cellKey: target.key,
         row: target.row,
@@ -1575,7 +1597,7 @@ function buildHeadsetImportPreview(params: {
         portNumber: target.portNumber,
         pcName: target.pcName,
         headsetSerial: String(chosen.headsetSerial),
-        headsetModel: chosen.headsetModel,
+        headsetModel: cleanModel,
         previousSerial: target.assets.headset.serial || '',
         previousModel: target.headsetModel || '',
         cellRef: chosen.cellRef,
@@ -1584,7 +1606,7 @@ function buildHeadsetImportPreview(params: {
       unmatched.push({
         portNumber: chosen.rawPort,
         headsetSerial: String(chosen.headsetSerial),
-        headsetModel: chosen.headsetModel,
+        headsetModel: cleanModel,
         cellRef: chosen.cellRef,
       });
     }
@@ -1593,6 +1615,7 @@ function buildHeadsetImportPreview(params: {
   matched.sort((a, b) => a.row - b.row || a.col - b.col);
   duplicates.sort((a, b) => a.portNumber.localeCompare(b.portNumber));
   unmatched.sort((a, b) => a.portNumber.localeCompare(b.portNumber));
+  flaggedSerialModels.sort((a, b) => a.portNumber.localeCompare(b.portNumber));
 
   return {
     fileName,
@@ -1600,6 +1623,7 @@ function buildHeadsetImportPreview(params: {
     mode,
     matched,
     missingModelCount,
+    flaggedSerialModels,
     duplicates,
     unmatched,
     skippedSingleLine,
@@ -1902,17 +1926,17 @@ function toExcelARGB(hex?: string, fallback = 'FF0F172A'): string {
 function getStationTypeExcelColors(stationType: StationType): { fill: string; font: string } {
   switch (stationType) {
     case 'support':
-      return { fill: 'FFEEF2FF', font: 'FF3730A3' }; // indigo-50 / indigo-800 (Asset Details badge)
+      return { fill: 'FF4F46E5', font: 'FFFFFFFF' }; // solid indigo-600
     case 'printer':
-      return { fill: 'FFE0F2FE', font: 'FF075985' }; // sky-100 / sky-800
+      return { fill: 'FF2563EB', font: 'FFFFFFFF' }; // solid blue-600
     case 'boardroom':
-      return { fill: 'FFEDE9FE', font: 'FF5B21B6' }; // violet-100 / violet-800
+      return { fill: 'FF7C3AED', font: 'FFFFFFFF' }; // solid purple-600
     case 'network':
-      return { fill: 'FFCFFAFE', font: 'FF155E75' }; // cyan-100 / cyan-800
+      return { fill: 'FF0D9488', font: 'FFFFFFFF' }; // solid teal-600
     case 'other':
-      return { fill: 'FFE0E7FF', font: 'FF3730A3' }; // indigo-100 / indigo-800
+      return { fill: 'FF334155', font: 'FFFFFFFF' }; // solid slate-700
     default:
-      return { fill: 'FFF1F5F9', font: 'FF475569' };
+      return { fill: 'FF475569', font: 'FFFFFFFF' }; // solid slate-600
   }
 }
 
@@ -1993,16 +2017,11 @@ export async function exportFloorAsStyledXLSX(
       } else {
         fillHex =
           cell.status === 'complete'
-            ? 'FFDCFCE7' // green-100
+            ? 'FF16A34A' // solid green-600
             : cell.status === 'missing'
-              ? 'FFFEF3C7' // amber-100
-              : 'FFF1F5F9'; // slate-100
-        fontHex =
-          cell.status === 'complete'
-            ? 'FF065F46'
-            : cell.status === 'missing'
-              ? 'FF78350F'
-              : 'FF475569';
+              ? 'FFD97706' // solid amber-600
+              : 'FF475569'; // solid slate-600
+        fontHex = 'FFFFFFFF';
       }
 
       exCell.fill = {
@@ -2022,13 +2041,13 @@ export async function exportFloorAsStyledXLSX(
       exCell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: customHex ? toExcelARGB(customHex) : 'FFE2E8F0' },
+        fgColor: { argb: customHex ? toExcelARGB(customHex) : 'FF334155' },
       };
       exCell.font = {
         name: 'Calibri',
         size: 9,
         bold: true,
-        color: { argb: customHex ? toExcelARGB(getContrastTextColor(customHex), 'FF0F172A') : 'FF1E293B' },
+        color: { argb: customHex ? toExcelARGB(getContrastTextColor(customHex), 'FF0F172A') : 'FFFFFFFF' },
       };
     } else if (cell.kind === 'structural') {
       exCell.value = cell.label;
@@ -2036,14 +2055,14 @@ export async function exportFloorAsStyledXLSX(
       exCell.fill = {
         type: 'pattern',
         pattern: 'solid',
-        fgColor: { argb: customHex ? toExcelARGB(customHex) : 'FFE2E8F0' },
+        fgColor: { argb: customHex ? toExcelARGB(customHex) : 'FF64748B' },
       };
       exCell.font = {
         name: 'Calibri',
         size: 8,
         italic: true,
         bold: true,
-        color: { argb: customHex ? toExcelARGB(getContrastTextColor(customHex), 'FF0F172A') : 'FF475569' },
+        color: { argb: customHex ? toExcelARGB(getContrastTextColor(customHex), 'FF0F172A') : 'FFFFFFFF' },
       };
     } else if (cell.kind === 'capacity') {
       exCell.value = Number(cell.label) || cell.label;
@@ -2226,24 +2245,17 @@ export async function exportFloorAsStyledXLSX(
         fgColor: {
           argb:
             status === 'complete'
-              ? 'FFDCFCE7'
+              ? 'FF16A34A'
               : status === 'missing'
-                ? 'FFFEF3C7'
-                : 'FFF1F5F9',
+                ? 'FFD97706'
+                : 'FF475569',
         },
       };
       statusCell.font = {
         name: 'Calibri',
         size: 9,
         bold: true,
-        color: {
-          argb:
-            status === 'complete'
-              ? 'FF065F46'
-              : status === 'missing'
-                ? 'FF78350F'
-                : 'FF475569',
-        },
+        color: { argb: 'FFFFFFFF' },
       };
     }
     statusCell.alignment = { horizontal: 'center', vertical: 'middle' };

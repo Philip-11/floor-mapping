@@ -130,8 +130,8 @@ const GridCell = memo(function GridCell({
         data-cell-key={key}
         style={mergedStyle}
         title={customHex ? `${cell.label}\nCustom color: ${customHex}` : cell.label}
-        className={`relative w-full h-full px-1.5 flex items-center justify-center border border-slate-300/80 text-[10px] font-semibold leading-tight text-center overflow-hidden select-none ${
-          customHex ? '' : 'bg-slate-100/95 text-slate-700'
+        className={`relative w-full h-full px-1.5 flex items-center justify-center border text-[10px] font-semibold leading-tight text-center overflow-hidden select-none ${
+          customHex ? 'border-slate-800/30' : 'bg-slate-700 text-white border-slate-800'
         }`}
       >
         <span className="truncate">{cell.label}</span>
@@ -145,8 +145,8 @@ const GridCell = memo(function GridCell({
         data-cell-key={key}
         style={mergedStyle}
         title={customHex ? `${cell.label}\nCustom color: ${customHex}` : cell.label}
-        className={`relative w-full h-full px-1 flex items-center justify-center border border-dashed border-slate-300 text-[9px] font-semibold tracking-wider uppercase leading-tight text-center overflow-hidden select-none ${
-          customHex ? '' : 'bg-slate-200/70 text-slate-600'
+        className={`relative w-full h-full px-1 flex items-center justify-center border border-dashed text-[9px] font-semibold tracking-wider uppercase leading-tight text-center overflow-hidden select-none ${
+          customHex ? 'border-slate-800/30' : 'bg-slate-500 text-white border-slate-600'
         }`}
       >
         <span className="truncate">{cell.label}</span>
@@ -165,7 +165,7 @@ const GridCell = memo(function GridCell({
             : `Pod capacity: ${cell.label}`
         }
         className={`relative w-full h-full flex items-center justify-center text-[10px] font-mono tabular-nums font-medium select-none border-r border-b border-slate-100/80 ${
-          customHex ? '' : 'text-slate-400'
+          customHex ? '' : 'text-slate-500'
         }`}
       >
         {cell.label}
@@ -180,7 +180,7 @@ const GridCell = memo(function GridCell({
         style={customStyle}
         title={customHex ? `${cell.label}\nCustom color: ${customHex}` : cell.label}
         className={`relative w-full h-full px-1 flex items-center justify-center text-[9px] italic overflow-hidden select-none border-r border-b border-slate-100/80 ${
-          customHex ? '' : 'text-slate-500'
+          customHex ? '' : 'text-slate-600'
         }`}
       >
         <span className="truncate">{cell.label}</span>
@@ -201,45 +201,45 @@ const GridCell = memo(function GridCell({
   let TypeIcon: typeof Printer | null = null;
   if (isNonWorkstation) {
     if (cell.stationType === 'printer') {
-      statusClasses = 'bg-sky-50 border-sky-400/80 text-sky-950 hover:bg-sky-100/90';
-      statusBorderClass = 'border-sky-500/80';
-      statusDotColor = 'bg-sky-500';
-      iconColorClass = 'text-sky-700';
+      statusClasses = 'bg-blue-600 border-blue-700 text-white hover:bg-blue-700';
+      statusBorderClass = 'border-blue-700';
+      statusDotColor = 'bg-blue-600';
+      iconColorClass = 'text-white/90';
       TypeIcon = Printer;
     } else if (cell.stationType === 'boardroom') {
-      statusClasses = 'bg-violet-50 border-violet-400/80 text-violet-950 hover:bg-violet-100/90';
-      statusBorderClass = 'border-violet-500/80';
-      statusDotColor = 'bg-violet-500';
-      iconColorClass = 'text-violet-700';
+      statusClasses = 'bg-purple-600 border-purple-700 text-white hover:bg-purple-700';
+      statusBorderClass = 'border-purple-700';
+      statusDotColor = 'bg-purple-600';
+      iconColorClass = 'text-white/90';
       TypeIcon = Tv;
     } else if (cell.stationType === 'network') {
-      statusClasses = 'bg-cyan-50 border-cyan-400/80 text-cyan-950 hover:bg-cyan-100/90';
-      statusBorderClass = 'border-cyan-500/80';
-      statusDotColor = 'bg-cyan-500';
-      iconColorClass = 'text-cyan-700';
+      statusClasses = 'bg-teal-600 border-teal-700 text-white hover:bg-teal-700';
+      statusBorderClass = 'border-teal-700';
+      statusDotColor = 'bg-teal-600';
+      iconColorClass = 'text-white/90';
       TypeIcon = Network;
     } else {
-      statusClasses = 'bg-indigo-50 border-indigo-300/90 text-indigo-950 hover:bg-indigo-100/90';
-      statusBorderClass = 'border-indigo-400/90';
-      statusDotColor = 'bg-indigo-500';
-      iconColorClass = 'text-indigo-700';
+      statusClasses = 'bg-slate-700 border-slate-800 text-white hover:bg-slate-800';
+      statusBorderClass = 'border-slate-800';
+      statusDotColor = 'bg-slate-700';
+      iconColorClass = 'text-white/90';
       TypeIcon = Bookmark;
     }
   } else if (cell.status === 'complete') {
-    statusClasses = 'bg-emerald-100 border-emerald-500/70 text-emerald-950 hover:bg-emerald-200/80';
-    statusBorderClass = 'border-emerald-600/80';
-    statusDotColor = 'bg-emerald-500';
-    iconColorClass = 'text-emerald-700';
+    statusClasses = 'bg-green-600 border-green-700 text-white hover:bg-green-700';
+    statusBorderClass = 'border-green-700';
+    statusDotColor = 'bg-green-600';
+    iconColorClass = 'text-white/95';
   } else if (cell.status === 'missing') {
-    statusClasses = 'bg-amber-50 border-amber-400/80 text-amber-950 hover:bg-amber-100/90';
-    statusBorderClass = 'border-amber-500/90';
-    statusDotColor = 'bg-amber-500';
-    iconColorClass = 'text-amber-700';
+    statusClasses = 'bg-amber-600 border-amber-700 text-white hover:bg-amber-700';
+    statusBorderClass = 'border-amber-700';
+    statusDotColor = 'bg-amber-600';
+    iconColorClass = 'text-white/95';
   } else {
-    statusClasses = 'bg-slate-100 border-slate-300 text-slate-600 hover:bg-slate-200/80';
-    statusBorderClass = 'border-slate-400/80';
-    statusDotColor = 'bg-slate-400';
-    iconColorClass = 'text-slate-400';
+    statusClasses = 'bg-slate-600 border-slate-700 text-white hover:bg-slate-700';
+    statusBorderClass = 'border-slate-700';
+    statusDotColor = 'bg-slate-500';
+    iconColorClass = 'text-white/85';
   }
 
   const statusLetter = cell.status === 'complete' ? 'C' : cell.status === 'missing' ? 'M' : 'V';
@@ -319,7 +319,7 @@ const GridCell = memo(function GridCell({
         <span
           aria-hidden="true"
           className={`absolute top-[2px] left-[3px] text-[6.5px] font-bold leading-none px-[2px] py-[0.5px] rounded-[2px] ${
-            customHex ? 'bg-slate-900/15' : 'bg-indigo-100 text-indigo-700'
+            customHex ? 'bg-slate-900/15' : 'bg-white/25 text-white'
           }`}
         >
           S

@@ -8,6 +8,7 @@ import { CloudErrorBanner } from './components/CloudErrorBanner';
 import { FloorGrid } from './components/FloorGrid';
 import { DeleteFloorModal, RenameFloorModal } from './components/FloorModals';
 import { ImportModal } from './components/ImportModal';
+import { ManageModelsModal, type HeadsetModelEntry } from './components/ManageModelsModal';
 import { SelectionBar } from './components/SelectionBar';
 import { SummaryStrip } from './components/SummaryStrip';
 import { Toolbar, type SearchMatchBreakdown } from './components/Toolbar';
@@ -31,6 +32,7 @@ import {
   clampString,
   getStationTypeLabel,
   isWorkstationStationType,
+  looksLikeSerialNumber,
   makeCellKey,
   makeSelectionId,
   normalizeHexColor,
@@ -71,6 +73,20 @@ import {
 } from './services/floorplanRepository';
 
 const EMPTY_LAYER: RawFloorLayer = { rows: [], rowCount: 0, colCount: 0 };
+const HIDDEN_PRESET_MODELS_KEY = 'floorgrid-hidden-preset-models';
+
+function readHiddenPresetModels(): string[] {
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_PRESET_MODELS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string').map((v) => v.toLowerCase())
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 function parsePortPrefixAndNumber(raw: string): { prefix: string; num: number } | null {
   const cleaned = raw.trim().toUpperCase();
@@ -221,6 +237,10 @@ export default function App() {
   const [selectMode, setSelectMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [bulkDrawerOpen, setBulkDrawerOpen] = useState(false);
+  const [manageModelsOpen, setManageModelsOpen] = useState(false);
+  const [hiddenPresetModels, setHiddenPresetModels] = useState<string[]>(() =>
+    readHiddenPresetModels()
+  );
   const [lastBulkUndo, setLastBulkUndo] = useState<BulkUndoSnapshot | null>(null);
   const [undoBusy, setUndoBusy] = useState(false);
   const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
@@ -286,6 +306,7 @@ export default function App() {
         setIsShowingDefaults(false);
         setDrawerTarget(null);
         setBulkDrawerOpen(false);
+        setManageModelsOpen(false);
         setSelectMode(false);
         setSelectedIds(new Set());
         setLastBulkUndo(null);
@@ -491,7 +512,8 @@ export default function App() {
         e.preventDefault();
         searchInputRef.current?.focus();
       } else if (e.key === 'Escape') {
-        if (renameTarget) setRenameTarget(null);
+        if (manageModelsOpen) setManageModelsOpen(false);
+        else if (renameTarget) setRenameTarget(null);
         else if (deleteTarget) setDeleteTarget(null);
         else if (bulkDrawerOpen) setBulkDrawerOpen(false);
         else if (alignOpen) setAlignOpen(false);
@@ -502,7 +524,16 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [renameTarget, deleteTarget, bulkDrawerOpen, alignOpen, importOpen, drawerTarget, selectMode]);
+  }, [
+    manageModelsOpen,
+    renameTarget,
+    deleteTarget,
+    bulkDrawerOpen,
+    alignOpen,
+    importOpen,
+    drawerTarget,
+    selectMode,
+  ]);
 
   const activeFloor = useMemo(
     () => floors.find((f) => f.id === activeFloorId) || floors[0] || null,
@@ -519,6 +550,56 @@ export default function App() {
     });
     return out;
   }, [selectedIds, activeFloor]);
+
+  const hiddenPresetSet = useMemo(() => new Set(hiddenPresetModels), [hiddenPresetModels]);
+
+  // All saved/detected headset models across ALL shared floors (with station & floor counts)
+  const headsetModelEntries = useMemo<HeadsetModelEntry[]>(() => {
+    const presetLowerSet = new Set(PRESET_HEADSET_MODELS.map((p) => p.toLowerCase()));
+    const byExact = new Map<string, { count: number; floors: Set<string>; isPreset: boolean }>();
+
+    for (const preset of PRESET_HEADSET_MODELS) {
+      if (!hiddenPresetSet.has(preset.toLowerCase())) {
+        byExact.set(preset, { count: 0, floors: new Set(), isPreset: true });
+      }
+    }
+
+    floors.forEach((fp) => {
+      fp.cells.forEach((cell) => {
+        if (cell.kind !== 'workstation' || !cell.headsetModel) return;
+        const trimmed = cell.headsetModel.trim();
+        if (!trimmed) return;
+        const existing = byExact.get(trimmed);
+        if (existing) {
+          existing.count++;
+          existing.floors.add(fp.id);
+        } else {
+          byExact.set(trimmed, {
+            count: 1,
+            floors: new Set([fp.id]),
+            isPreset: presetLowerSet.has(trimmed.toLowerCase()),
+          });
+        }
+      });
+    });
+
+    const entries: HeadsetModelEntry[] = Array.from(byExact.entries()).map(([model, info]) => ({
+      model,
+      count: info.count,
+      floorCount: info.floors.size,
+      isPreset: info.isPreset,
+    }));
+
+    entries.sort((a, b) => {
+      const aSerial = looksLikeSerialNumber(a.model) ? 0 : 1;
+      const bSerial = looksLikeSerialNumber(b.model) ? 0 : 1;
+      if (aSerial !== bSerial) return aSerial - bSerial;
+      if (a.isPreset !== b.isPreset) return a.isPreset ? -1 : 1;
+      return a.model.localeCompare(b.model);
+    });
+
+    return entries;
+  }, [floors, hiddenPresetSet]);
 
   // Grouped selection across all affected floors (for SelectionBar, BulkEditDrawer, and atomic floor batches)
   const { affectedFloorSummaries, bulkZones, bulkHeadsetModels } = useMemo(() => {
@@ -537,6 +618,7 @@ export default function App() {
 
     for (const preset of PRESET_HEADSET_MODELS) {
       const lower = preset.toLowerCase();
+      if (hiddenPresetSet.has(lower)) continue;
       if (!seenModels.has(lower)) {
         seenModels.add(lower);
         models.push(preset);
@@ -568,13 +650,14 @@ export default function App() {
       bulkZones: Array.from(zoneSet).sort((a, b) => a.localeCompare(b)),
       bulkHeadsetModels: models,
     };
-  }, [selectedIds, floors]);
+  }, [selectedIds, floors, hiddenPresetSet]);
 
   const floorHeadsetModels = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const preset of PRESET_HEADSET_MODELS) {
       const lower = preset.toLowerCase();
+      if (hiddenPresetSet.has(lower)) continue;
       if (!seen.has(lower)) {
         seen.add(lower);
         out.push(preset);
@@ -595,7 +678,7 @@ export default function App() {
       out.push(...extras);
     }
     return out;
-  }, [activeFloor]);
+  }, [activeFloor, hiddenPresetSet]);
 
   // Reset zone filter & search match cursor when switching floors
   const handleSelectFloor = useCallback((id: string) => {
@@ -1191,6 +1274,109 @@ export default function App() {
     [activeFloor, user, searchMatchKeys, executePartialBulkPatch]
   );
 
+  // Persist hidden built-in preset models in localStorage
+  const updateHiddenPresets = useCallback((updater: (prev: Set<string>) => Set<string>) => {
+    setHiddenPresetModels((prev) => {
+      const next = Array.from(updater(new Set(prev)));
+      try {
+        window.localStorage.setItem(HIDDEN_PRESET_MODELS_KEY, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  // Rename or merge a headset model across ALL shared floors (one Firestore batch per floor + Undo)
+  const handleRenameHeadsetModel = useCallback(
+    async (oldModel: string, newModel: string) => {
+      const trimmedNew = clampString(newModel, VALIDATION_LIMITS.headsetModelMaxLength);
+      if (!trimmedNew || trimmedNew === oldModel) return;
+
+      const presetLowerSet = new Set(PRESET_HEADSET_MODELS.map((p) => p.toLowerCase()));
+      const targetsByFloor = new Map<string, string[]>();
+      let affectedCount = 0;
+
+      floors.forEach((fp) => {
+        const keys: string[] = [];
+        fp.cells.forEach((cell) => {
+          if (cell.kind !== 'workstation') return;
+          if ((cell.headsetModel || '').trim() === oldModel) {
+            keys.push(cell.key);
+          }
+        });
+        if (keys.length > 0) {
+          targetsByFloor.set(fp.id, keys);
+          affectedCount += keys.length;
+        }
+      });
+
+      updateHiddenPresets((set) => {
+        if (presetLowerSet.has(oldModel.toLowerCase()) && oldModel.toLowerCase() !== trimmedNew.toLowerCase()) {
+          set.add(oldModel.toLowerCase());
+        }
+        set.delete(trimmedNew.toLowerCase());
+        return set;
+      });
+
+      if (affectedCount === 0) {
+        showToast(`Renamed headset model "${oldModel}" → "${trimmedNew}"`);
+        return;
+      }
+
+      await executePartialBulkPatch({
+        targetsByFloor,
+        patch: { headsetModel: trimmedNew },
+        enabledFields: ['headsetModel'],
+        description: `Renamed headset model "${oldModel}" → "${trimmedNew}"`,
+      });
+    },
+    [floors, updateHiddenPresets, executePartialBulkPatch, showToast]
+  );
+
+  // Delete a headset model and clear it from all affected stations across ALL shared floors (Undo supported)
+  const handleDeleteHeadsetModel = useCallback(
+    async (model: string) => {
+      const presetLowerSet = new Set(PRESET_HEADSET_MODELS.map((p) => p.toLowerCase()));
+      const targetsByFloor = new Map<string, string[]>();
+      let affectedCount = 0;
+
+      floors.forEach((fp) => {
+        const keys: string[] = [];
+        fp.cells.forEach((cell) => {
+          if (cell.kind !== 'workstation') return;
+          if ((cell.headsetModel || '').trim() === model) {
+            keys.push(cell.key);
+          }
+        });
+        if (keys.length > 0) {
+          targetsByFloor.set(fp.id, keys);
+          affectedCount += keys.length;
+        }
+      });
+
+      if (presetLowerSet.has(model.toLowerCase())) {
+        updateHiddenPresets((set) => {
+          set.add(model.toLowerCase());
+          return set;
+        });
+      }
+
+      if (affectedCount === 0) {
+        showToast(`Removed "${model}" from headset model list`);
+        return;
+      }
+
+      await executePartialBulkPatch({
+        targetsByFloor,
+        patch: { headsetModel: null },
+        enabledFields: ['headsetModel'],
+        description: `Deleted headset model "${model}"`,
+      });
+    },
+    [floors, updateHiddenPresets, executePartialBulkPatch, showToast]
+  );
+
   // Commit non-destructive coordinate-free headset map import updates to shared workspace
   const handleApplyHeadsetImport = useCallback(
     async (
@@ -1597,6 +1783,7 @@ export default function App() {
             headsetModels={floorHeadsetModels}
             onClose={() => setDrawerTarget(null)}
             onSave={handleSaveWorkstation}
+            onOpenManageModels={() => setManageModelsOpen(true)}
           />
 
           <AlignLayersModal
@@ -1648,6 +1835,15 @@ export default function App() {
         headsetModels={bulkHeadsetModels}
         onClose={() => setBulkDrawerOpen(false)}
         onApply={handleApplyBulkDrawerPatch}
+        onOpenManageModels={() => setManageModelsOpen(true)}
+      />
+
+      <ManageModelsModal
+        open={manageModelsOpen}
+        models={headsetModelEntries}
+        onClose={() => setManageModelsOpen(false)}
+        onRenameModel={handleRenameHeadsetModel}
+        onDeleteModel={handleDeleteHeadsetModel}
       />
 
       {toast && (
