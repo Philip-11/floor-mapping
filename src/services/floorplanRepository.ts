@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import {
   type AlignmentOffset,
+  type BulkCellPatch,
   type WorkstationEditRecord,
   clampString,
   createEmptyAssets,
@@ -80,7 +81,8 @@ function buildSharedEditPayload(
     monitor1Tag: clampString(edit.assets.monitor1.tag, VALIDATION_LIMITS.assetFieldMaxLength),
     monitor2Serial: clampString(edit.assets.monitor2.serial, VALIDATION_LIMITS.assetFieldMaxLength),
     monitor2Tag: clampString(edit.assets.monitor2.tag, VALIDATION_LIMITS.assetFieldMaxLength),
-    headsetSerial: clampString(edit.assets.headset.serial, VALIDATION_LIMITS.assetFieldMaxLength),
+    headsetSerial: clampString(String(edit.assets.headset.serial ?? ''), VALIDATION_LIMITS.assetFieldMaxLength),
+    headsetModel: clampString(edit.headsetModel || '', VALIDATION_LIMITS.headsetModelMaxLength),
     headsetTag: clampString(edit.assets.headset.tag, VALIDATION_LIMITS.assetFieldMaxLength),
     mouseSerial: clampString(edit.assets.mouse.serial, VALIDATION_LIMITS.assetFieldMaxLength),
     mouseTag: clampString(edit.assets.mouse.tag, VALIDATION_LIMITS.assetFieldMaxLength),
@@ -105,6 +107,7 @@ function docToEditRecord(data: Record<string, unknown>): WorkstationEditRecord {
   assets.keyboard.serial = String(data.keyboardSerial ?? '');
   assets.keyboard.tag = String(data.keyboardTag ?? '');
   const customColor = normalizeHexColor(data.customColor);
+  const headsetModel = clampString(String(data.headsetModel ?? ''), VALIDATION_LIMITS.headsetModelMaxLength);
 
   return {
     row: Number(data.row ?? 0),
@@ -113,6 +116,7 @@ function docToEditRecord(data: Record<string, unknown>): WorkstationEditRecord {
     pcName: String(data.pcName ?? ''),
     stationType: normalizeStationType(data.stationType),
     ...(customColor ? { customColor } : {}),
+    ...(headsetModel ? { headsetModel } : {}),
     zone: String(data.zone ?? ''),
     notes: String(data.notes ?? ''),
     assets,
@@ -367,6 +371,150 @@ export async function saveCloudBulkEdits(params: {
         const ref = doc(firestore, `${editsPath}/${safeCellKey}`);
         const payload = buildSharedEditPayload(user.uid, safeFloorId, edit);
         batch.set(ref, payload);
+      }
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, editsPath);
+  }
+}
+
+/**
+ * Applies a BulkCellPatch strictly to the fields explicitly present on `patch`,
+ * normalizing `null` values to cleared/unset without touching pcName, portNumber,
+ * headsetSerial, or any other hardware asset field.
+ */
+export function applyBulkPatchToEditRecord(
+  base: WorkstationEditRecord,
+  patch: BulkCellPatch,
+  updatedAtIso: string
+): WorkstationEditRecord {
+  const next: WorkstationEditRecord = {
+    ...base,
+    assets: {
+      cpu: { ...base.assets.cpu },
+      monitor1: { ...base.assets.monitor1 },
+      monitor2: { ...base.assets.monitor2 },
+      headset: { ...base.assets.headset },
+      mouse: { ...base.assets.mouse },
+      keyboard: { ...base.assets.keyboard },
+    },
+    updatedAt: updatedAtIso,
+  };
+
+  if ('stationType' in patch && patch.stationType !== undefined) {
+    next.stationType = normalizeStationType(patch.stationType);
+  }
+  if ('customColor' in patch && patch.customColor !== undefined) {
+    const valid = patch.customColor === null ? undefined : normalizeHexColor(patch.customColor);
+    if (valid) next.customColor = valid;
+    else delete next.customColor;
+  }
+  if ('zone' in patch && patch.zone !== undefined) {
+    next.zone =
+      patch.zone === null ? '' : clampString(patch.zone, VALIDATION_LIMITS.zoneMaxLength);
+  }
+  if ('headsetModel' in patch && patch.headsetModel !== undefined) {
+    const trimmed =
+      patch.headsetModel === null
+        ? ''
+        : clampString(patch.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength);
+    if (trimmed) next.headsetModel = trimmed;
+    else delete next.headsetModel;
+  }
+  if ('notes' in patch && patch.notes !== undefined) {
+    next.notes =
+      patch.notes === null ? '' : clampString(patch.notes, VALIDATION_LIMITS.notesMaxLength);
+  }
+
+  return next;
+}
+
+function buildPartialFirestorePatch(
+  userId: string,
+  patch: BulkCellPatch
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    updatedBy: userId,
+    updatedAt: serverTimestamp(),
+  };
+
+  if ('stationType' in patch && patch.stationType !== undefined) {
+    payload.stationType = normalizeStationType(patch.stationType);
+  }
+  if ('customColor' in patch && patch.customColor !== undefined) {
+    payload.customColor =
+      patch.customColor === null ? '' : normalizeHexColor(patch.customColor) || '';
+  }
+  if ('zone' in patch && patch.zone !== undefined) {
+    payload.zone =
+      patch.zone === null ? '' : clampString(patch.zone, VALIDATION_LIMITS.zoneMaxLength);
+  }
+  if ('headsetModel' in patch && patch.headsetModel !== undefined) {
+    payload.headsetModel =
+      patch.headsetModel === null
+        ? ''
+        : clampString(patch.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength);
+  }
+  if ('notes' in patch && patch.notes !== undefined) {
+    payload.notes =
+      patch.notes === null ? '' : clampString(patch.notes, VALIDATION_LIMITS.notesMaxLength);
+  }
+
+  return payload;
+}
+
+/**
+ * Partially patches selected workstation documents on ONE floor in a single
+ * Firestore writeBatch (chunked at 400 ops). Existing docs receive `batch.update`
+ * with ONLY the enabled fields so `pcName` and `headsetSerial` are never overwritten.
+ */
+export async function patchCloudFloorCells(params: {
+  floorId: string;
+  floorName: string;
+  offset: AlignmentOffset;
+  rowCount: number;
+  colCount: number;
+  ensureFloorMeta?: boolean;
+  existingDocKeys: Set<string>;
+  items: {
+    cellKey: string;
+    patch: BulkCellPatch;
+    fallbackEdit?: WorkstationEditRecord;
+  }[];
+}): Promise<void> {
+  const { firestore, user } = requireDbAndUser();
+  if (params.items.length === 0) return;
+
+  if (params.ensureFloorMeta) {
+    await upsertCloudFloorMeta({
+      floorId: params.floorId,
+      name: params.floorName,
+      offset: params.offset,
+      rowCount: params.rowCount,
+      colCount: params.colCount,
+    });
+  }
+
+  const safeFloorId = sanitizeId(params.floorId, VALIDATION_LIMITS.floorIdMaxLength);
+  const editsPath = sharedFloorEditsPath(safeFloorId);
+  const nowIso = new Date().toISOString();
+  const CHUNK_SIZE = 400;
+
+  try {
+    for (let i = 0; i < params.items.length; i += CHUNK_SIZE) {
+      const batch = writeBatch(firestore);
+      const chunk = params.items.slice(i, i + CHUNK_SIZE);
+      for (const item of chunk) {
+        const safeCellKey = sanitizeId(item.cellKey, VALIDATION_LIMITS.idMaxLength);
+        const ref = doc(firestore, `${editsPath}/${safeCellKey}`);
+
+        if (params.existingDocKeys.has(item.cellKey)) {
+          batch.update(ref, buildPartialFirestorePatch(user.uid, item.patch));
+        } else if (item.fallbackEdit) {
+          const merged = applyBulkPatchToEditRecord(item.fallbackEdit, item.patch, nowIso);
+          batch.set(ref, buildSharedEditPayload(user.uid, safeFloorId, merged));
+        }
       }
       await batch.commit();
     }

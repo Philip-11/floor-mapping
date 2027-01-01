@@ -1,29 +1,40 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { FileSpreadsheet, Loader2, RotateCcw, Upload } from 'lucide-react';
+import { FileSpreadsheet, Loader2, RotateCcw, Upload, X } from 'lucide-react';
 import { AlignLayersModal } from './components/AlignLayersModal';
 import { AuthGate } from './components/AuthGate';
+import { BulkEditDrawer, type AffectedFloorSummary } from './components/BulkEditDrawer';
 import { CloudErrorBanner } from './components/CloudErrorBanner';
 import { FloorGrid } from './components/FloorGrid';
 import { DeleteFloorModal, RenameFloorModal } from './components/FloorModals';
 import { ImportModal } from './components/ImportModal';
+import { SelectionBar } from './components/SelectionBar';
 import { SummaryStrip } from './components/SummaryStrip';
 import { Toolbar, type SearchMatchBreakdown } from './components/Toolbar';
 import { TopBar } from './components/TopBar';
 import { WorkstationDrawer } from './components/WorkstationDrawer';
 import {
   ASSET_FIELDS,
+  PRESET_HEADSET_MODELS,
+  VALIDATION_LIMITS,
   type AlignmentOffset,
+  type BulkCellPatch,
+  type BulkEditableField,
+  type BulkUndoFloorSnapshot,
+  type BulkUndoSnapshot,
   type DisplayMode,
   type FloorCell,
   type FloorPlan,
   type RawFloorLayer,
   type StatusFilter,
   type WorkstationEditRecord,
+  clampString,
   getStationTypeLabel,
   isWorkstationStationType,
   makeCellKey,
+  makeSelectionId,
   normalizeHexColor,
+  parseSelectionId,
 } from './types/floorplan';
 import {
   BUNDLED_FLOORS,
@@ -47,9 +58,11 @@ import {
 } from './services/firebase';
 import {
   type CloudFloorMeta,
+  applyBulkPatchToEditRecord,
   deleteCloudFloor,
   fetchSharedFloorEdits,
   migrateLegacyUserFloorsToShared,
+  patchCloudFloorCells,
   saveCloudBulkEdits,
   saveCloudWorkstationEdit,
   subscribeSharedFloorEdits,
@@ -59,12 +72,94 @@ import {
 
 const EMPTY_LAYER: RawFloorLayer = { rows: [], rowCount: 0, colCount: 0 };
 
+function parsePortPrefixAndNumber(raw: string): { prefix: string; num: number } | null {
+  const cleaned = raw.trim().toUpperCase();
+  if (!cleaned) return null;
+  const match = cleaned.match(/^([A-Z]*-*)(\d+)$/);
+  if (!match) return null;
+  const num = parseInt(match[2], 10);
+  if (Number.isNaN(num)) return null;
+  return { prefix: match[1].replace(/-+$/, ''), num };
+}
+
+function cellMatchesPortRange(
+  portNumber: string,
+  minNum: number,
+  maxNum: number,
+  prefixFilter: string
+): boolean {
+  const raw = portNumber.trim().toUpperCase();
+  if (!raw) return false;
+  // Handle single or slash/hyphen-combined port labels like D-145 or D-549/548
+  const primaryMatch = raw.match(/^([A-Z]*)-*/);
+  const leadingPrefix = (primaryMatch?.[1] || '').toUpperCase();
+  if (prefixFilter && leadingPrefix !== prefixFilter) return false;
+
+  const numbers = raw.match(/\d+/g);
+  if (!numbers) return false;
+  return numbers.some((token) => {
+    const val = parseInt(token, 10);
+    return !Number.isNaN(val) && val >= minNum && val <= maxNum;
+  });
+}
+
+function cellToFallbackEdit(cell: FloorCell, updatedAt: string): WorkstationEditRecord {
+  const customHex = normalizeHexColor(cell.customColor);
+  const headsetModel = cell.headsetModel
+    ? clampString(cell.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+    : undefined;
+  return {
+    row: cell.row,
+    col: cell.col,
+    portNumber: cell.portNumber,
+    pcName: cell.pcName,
+    stationType: cell.stationType,
+    ...(customHex ? { customColor: customHex } : {}),
+    ...(headsetModel ? { headsetModel } : {}),
+    zone: cell.zone,
+    notes: cell.notes,
+    assets: cloneAssets(cell.assets),
+    updatedAt,
+  };
+}
+
+/**
+ * Snapshots ONLY the fields being patched, normalizing any missing/empty values
+ * to `null` (never `undefined`) so Undo restores Firestore cleanly.
+ */
+function snapshotPatchedFields(cell: FloorCell, fields: BulkEditableField[]): BulkCellPatch {
+  const snap: BulkCellPatch = {};
+  for (const field of fields) {
+    switch (field) {
+      case 'stationType':
+        snap.stationType = cell.stationType;
+        break;
+      case 'customColor':
+        snap.customColor = normalizeHexColor(cell.customColor) ?? null;
+        break;
+      case 'zone':
+        snap.zone = cell.zone ? cell.zone : null;
+        break;
+      case 'headsetModel':
+        snap.headsetModel = cell.headsetModel ? cell.headsetModel : null;
+        break;
+      case 'notes':
+        snap.notes = cell.notes ? cell.notes : null;
+        break;
+    }
+  }
+  return snap;
+}
+
 function extractFloorWorkstationEdits(floor: FloorPlan): Record<string, WorkstationEditRecord> {
   const now = new Date().toISOString();
   const out: Record<string, WorkstationEditRecord> = {};
   floor.cells.forEach((cell) => {
     if (cell.kind !== 'workstation') return;
     const customHex = normalizeHexColor(cell.customColor);
+    const headsetModel = cell.headsetModel
+      ? clampString(cell.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+      : undefined;
     out[cell.key] = {
       row: cell.row,
       col: cell.col,
@@ -72,6 +167,7 @@ function extractFloorWorkstationEdits(floor: FloorPlan): Record<string, Workstat
       pcName: cell.pcName,
       stationType: cell.stationType,
       ...(customHex ? { customColor: customHex } : {}),
+      ...(headsetModel ? { headsetModel } : {}),
       zone: cell.zone,
       notes: cell.notes,
       assets: cloneAssets(cell.assets),
@@ -122,7 +218,12 @@ export default function App() {
   const [importOpen, setImportOpen] = useState(false);
   const [renameTarget, setRenameTarget] = useState<FloorPlan | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<FloorPlan | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDrawerOpen, setBulkDrawerOpen] = useState(false);
+  const [lastBulkUndo, setLastBulkUndo] = useState<BulkUndoSnapshot | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [toast, setToast] = useState<{ message: string; canUndo?: boolean } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -130,11 +231,15 @@ export default function App() {
   const fetchedEditsIdsRef = useRef<Set<string>>(new Set());
   const defaultBlueprintsLoadedRef = useRef(false);
 
-  const showToast = useCallback((message: string) => {
-    setToast(message);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
-  }, []);
+  const showToast = useCallback(
+    (message: string, opts?: { canUndo?: boolean; durationMs?: number }) => {
+      setToast({ message, canUndo: Boolean(opts?.canUndo) });
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      const duration = opts?.durationMs ?? (opts?.canUndo ? 12000 : 3200);
+      toastTimerRef.current = window.setTimeout(() => setToast(null), duration);
+    },
+    []
+  );
 
   // Load bundled CSV templates once in memory so we can display them if shared workspace is genuinely empty
   const ensureDefaultBlueprints = useCallback(async (): Promise<Record<string, FloorPlan>> => {
@@ -180,6 +285,10 @@ export default function App() {
         setActiveFloorId('');
         setIsShowingDefaults(false);
         setDrawerTarget(null);
+        setBulkDrawerOpen(false);
+        setSelectMode(false);
+        setSelectedIds(new Set());
+        setLastBulkUndo(null);
         setZoneFilter('');
         setSearchQuery('');
         setSyncLabel('Signed out');
@@ -384,19 +493,109 @@ export default function App() {
       } else if (e.key === 'Escape') {
         if (renameTarget) setRenameTarget(null);
         else if (deleteTarget) setDeleteTarget(null);
+        else if (bulkDrawerOpen) setBulkDrawerOpen(false);
         else if (alignOpen) setAlignOpen(false);
         else if (importOpen) setImportOpen(false);
         else if (drawerTarget) setDrawerTarget(null);
+        else if (selectMode) setSelectMode(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [renameTarget, deleteTarget, alignOpen, importOpen, drawerTarget]);
+  }, [renameTarget, deleteTarget, bulkDrawerOpen, alignOpen, importOpen, drawerTarget, selectMode]);
 
   const activeFloor = useMemo(
     () => floors.find((f) => f.id === activeFloorId) || floors[0] || null,
     [floors, activeFloorId]
   );
+
+  // Selected keys scoped to active floor (for FloorGrid highlight)
+  const selectedKeysForActiveFloor = useMemo(() => {
+    const out = new Set<string>();
+    if (!activeFloor) return out;
+    selectedIds.forEach((id) => {
+      const { floorId, cellKey } = parseSelectionId(id);
+      if (floorId === activeFloor.id) out.add(cellKey);
+    });
+    return out;
+  }, [selectedIds, activeFloor]);
+
+  // Grouped selection across all affected floors (for SelectionBar, BulkEditDrawer, and atomic floor batches)
+  const { affectedFloorSummaries, bulkZones, bulkHeadsetModels } = useMemo(() => {
+    const countsByFloor = new Map<string, number>();
+    selectedIds.forEach((id) => {
+      const { floorId, cellKey } = parseSelectionId(id);
+      const fp = floors.find((f) => f.id === floorId);
+      if (!fp || fp.cells.get(cellKey)?.kind !== 'workstation') return;
+      countsByFloor.set(floorId, (countsByFloor.get(floorId) || 0) + 1);
+    });
+
+    const summaries: AffectedFloorSummary[] = [];
+    const zoneSet = new Set<string>();
+    const seenModels = new Set<string>();
+    const models: string[] = [];
+
+    for (const preset of PRESET_HEADSET_MODELS) {
+      const lower = preset.toLowerCase();
+      if (!seenModels.has(lower)) {
+        seenModels.add(lower);
+        models.push(preset);
+      }
+    }
+    const extraModels: string[] = [];
+
+    floors.forEach((fp) => {
+      const count = countsByFloor.get(fp.id);
+      if (!count) return;
+      summaries.push({ floorId: fp.id, floorName: fp.name, count });
+      fp.zones.forEach((z) => zoneSet.add(z));
+      fp.cells.forEach((cell) => {
+        if (cell.kind !== 'workstation' || !cell.headsetModel) return;
+        const trimmed = cell.headsetModel.trim();
+        const lower = trimmed.toLowerCase();
+        if (trimmed && !seenModels.has(lower)) {
+          seenModels.add(lower);
+          extraModels.push(trimmed);
+        }
+      });
+    });
+
+    extraModels.sort((a, b) => a.localeCompare(b));
+    models.push(...extraModels);
+
+    return {
+      affectedFloorSummaries: summaries,
+      bulkZones: Array.from(zoneSet).sort((a, b) => a.localeCompare(b)),
+      bulkHeadsetModels: models,
+    };
+  }, [selectedIds, floors]);
+
+  const floorHeadsetModels = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const preset of PRESET_HEADSET_MODELS) {
+      const lower = preset.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        out.push(preset);
+      }
+    }
+    if (activeFloor) {
+      const extras: string[] = [];
+      activeFloor.cells.forEach((cell) => {
+        if (cell.kind !== 'workstation' || !cell.headsetModel) return;
+        const trimmed = cell.headsetModel.trim();
+        const lower = trimmed.toLowerCase();
+        if (trimmed && !seen.has(lower)) {
+          seen.add(lower);
+          extras.push(trimmed);
+        }
+      });
+      extras.sort((a, b) => a.localeCompare(b));
+      out.push(...extras);
+    }
+    return out;
+  }, [activeFloor]);
 
   // Reset zone filter & search match cursor when switching floors
   const handleSelectFloor = useCallback((id: string) => {
@@ -445,6 +644,7 @@ export default function App() {
         cell.pcName,
         cell.zone,
         cell.notes,
+        cell.headsetModel || '',
         cell.stationType,
         getStationTypeLabel(cell.stationType),
       ];
@@ -646,39 +846,361 @@ export default function App() {
     }
   }, [activeFloor, displayMode, showToast]);
 
-  // Bulk apply or clear custom highlight color across matched search cells in shared workspace
+  // Selection helpers (Shift+Click toggle, drag-box, range, search matches)
+  const handleToggleSelectCell = useCallback(
+    (cellKey: string) => {
+      if (!activeFloor) return;
+      const id = makeSelectionId(activeFloor.id, cellKey);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [activeFloor]
+  );
+
+  const handleDragSelectCells = useCallback(
+    (cellKeys: string[], additive: boolean) => {
+      if (!activeFloor) return;
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (!additive) {
+          // Replace only selections on the current floor while preserving other floors
+          prev.forEach((id) => {
+            if (parseSelectionId(id).floorId === activeFloor.id) next.delete(id);
+          });
+        }
+        for (const key of cellKeys) {
+          next.add(makeSelectionId(activeFloor.id, key));
+        }
+        return next;
+      });
+    },
+    [activeFloor]
+  );
+
+  const handleSelectSearchMatches = useCallback(() => {
+    if (!activeFloor || searchMatchKeys.length === 0) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const key of searchMatchKeys) {
+        next.add(makeSelectionId(activeFloor.id, key));
+      }
+      return next;
+    });
+    showToast(
+      `Added ${searchMatchKeys.length} search match${searchMatchKeys.length === 1 ? '' : 'es'} to selection`
+    );
+  }, [activeFloor, searchMatchKeys, showToast]);
+
+  const handleSelectRange = useCallback(
+    (params: { start: string; end: string; prefix?: string; additive?: boolean }): number => {
+      if (!activeFloor) return 0;
+      const parsedStart = parsePortPrefixAndNumber(params.start);
+      const parsedEnd = parsePortPrefixAndNumber(params.end);
+      if (!parsedStart || !parsedEnd) return 0;
+
+      const minNum = Math.min(parsedStart.num, parsedEnd.num);
+      const maxNum = Math.max(parsedStart.num, parsedEnd.num);
+
+      const rawPrefix = (params.prefix || '').trim().toUpperCase().replace(/-+$/, '');
+      const inferredPrefix =
+        rawPrefix ||
+        (parsedStart.prefix && parsedStart.prefix === parsedEnd.prefix
+          ? parsedStart.prefix
+          : parsedStart.prefix || parsedEnd.prefix || '');
+
+      const matchedKeys: string[] = [];
+      activeFloor.cells.forEach((cell) => {
+        if (cell.kind !== 'workstation' || !cell.portNumber) return;
+        if (cellMatchesPortRange(cell.portNumber, minNum, maxNum, inferredPrefix)) {
+          matchedKeys.push(cell.key);
+        }
+      });
+
+      if (matchedKeys.length === 0) return 0;
+
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        if (params.additive === false) {
+          prev.forEach((id) => {
+            if (parseSelectionId(id).floorId === activeFloor.id) next.delete(id);
+          });
+        }
+        for (const key of matchedKeys) {
+          next.add(makeSelectionId(activeFloor.id, key));
+        }
+        return next;
+      });
+
+      showToast(
+        `Selected ${matchedKeys.length} station${matchedKeys.length === 1 ? '' : 's'} in range on ${activeFloor.name}`
+      );
+      return matchedKeys.length;
+    },
+    [activeFloor, showToast]
+  );
+
+  // Core partial Firestore patch + Undo snapshot engine (one batch per affected floor)
+  const executePartialBulkPatch = useCallback(
+    async (params: {
+      targetsByFloor: Map<string, string[]>;
+      patch: BulkCellPatch;
+      enabledFields: BulkEditableField[];
+      description: string;
+      clearSelectionOnSuccess?: boolean;
+    }) => {
+      if (!user || params.enabledFields.length === 0) return;
+
+      const nowIso = new Date().toISOString();
+      const undoFloors: BulkUndoFloorSnapshot[] = [];
+      const localEditsDelta: Record<string, Record<string, WorkstationEditRecord>> = {};
+      let totalCount = 0;
+
+      const floorOps: {
+        floor: FloorPlan;
+        items: { cellKey: string; patch: BulkCellPatch; fallbackEdit?: WorkstationEditRecord }[];
+        existingDocKeys: Set<string>;
+        ensureFloorMeta: boolean;
+      }[] = [];
+
+      params.targetsByFloor.forEach((cellKeys, floorId) => {
+        const floor = floors.find((f) => f.id === floorId);
+        if (!floor) return;
+
+        const existingMap = cloudEditsByFloor[floorId] || {};
+        const existingDocKeys = new Set(Object.keys(existingMap));
+        const previousCellsById: Record<string, BulkCellPatch> = {};
+        const items: {
+          cellKey: string;
+          patch: BulkCellPatch;
+          fallbackEdit?: WorkstationEditRecord;
+        }[] = [];
+        const floorDelta: Record<string, WorkstationEditRecord> = {};
+
+        for (const key of cellKeys) {
+          const cell = floor.cells.get(key);
+          if (!cell || cell.kind !== 'workstation') continue;
+
+          // Snapshot previous values of ONLY the patched fields (missing -> null)
+          previousCellsById[key] = snapshotPatchedFields(cell, params.enabledFields);
+
+          const fallbackEdit = existingMap[key] || cellToFallbackEdit(cell, nowIso);
+          items.push({ cellKey: key, patch: params.patch, fallbackEdit });
+          floorDelta[key] = applyBulkPatchToEditRecord(fallbackEdit, params.patch, nowIso);
+          totalCount++;
+        }
+
+        if (items.length === 0) return;
+
+        undoFloors.push({
+          floorId: floor.id,
+          floorName: floor.name,
+          offset: floor.offset,
+          rowCount: floor.rowCount,
+          colCount: floor.colCount,
+          previousCellsById,
+        });
+        localEditsDelta[floor.id] = floorDelta;
+        floorOps.push({
+          floor,
+          items,
+          existingDocKeys,
+          ensureFloorMeta: !cloudFloorIds.has(floor.id),
+        });
+      });
+
+      if (totalCount === 0) return;
+
+      setSyncLabel('Saving...');
+      try {
+        for (const op of floorOps) {
+          await patchCloudFloorCells({
+            floorId: op.floor.id,
+            floorName: op.floor.name,
+            offset: op.floor.offset,
+            rowCount: op.floor.rowCount,
+            colCount: op.floor.colCount,
+            ensureFloorMeta: op.ensureFloorMeta,
+            existingDocKeys: op.existingDocKeys,
+            items: op.items,
+          });
+        }
+
+        setCloudEditsByFloor((prev) => {
+          const next = { ...prev };
+          for (const [fId, delta] of Object.entries(localEditsDelta)) {
+            next[fId] = { ...(prev[fId] || {}), ...delta };
+          }
+          return next;
+        });
+
+        setLastBulkUndo({
+          description: params.description,
+          totalCount,
+          floorCount: undoFloors.length,
+          patchedFields: params.enabledFields,
+          floors: undoFloors,
+        });
+
+        if (params.clearSelectionOnSuccess) {
+          setSelectedIds(new Set());
+          setSelectMode(false);
+        }
+
+        setCloudError(null);
+        setSyncLabel('Live · Shared workspace');
+        showToast(
+          `${params.description} (${totalCount} station${totalCount === 1 ? '' : 's'} across ${undoFloors.length} floor${undoFloors.length === 1 ? '' : 's'})`,
+          { canUndo: true, durationMs: 12000 }
+        );
+      } catch (err) {
+        setCloudError(parseCloudError(err));
+        setSyncLabel('Firestore write failed');
+        showToast('Failed to apply bulk update in Firestore');
+      }
+    },
+    [user, floors, cloudEditsByFloor, cloudFloorIds, showToast]
+  );
+
+  // Commit Bulk Edit Drawer patch across all selected floors
+  const handleApplyBulkDrawerPatch = useCallback(
+    async (patch: BulkCellPatch, enabledFields: BulkEditableField[]) => {
+      const targetsByFloor = new Map<string, string[]>();
+      selectedIds.forEach((id) => {
+        const { floorId, cellKey } = parseSelectionId(id);
+        const list = targetsByFloor.get(floorId) || [];
+        list.push(cellKey);
+        targetsByFloor.set(floorId, list);
+      });
+
+      await executePartialBulkPatch({
+        targetsByFloor,
+        patch,
+        enabledFields,
+        description: `Updated ${enabledFields.join(', ')}`,
+        clearSelectionOnSuccess: true,
+      });
+    },
+    [selectedIds, executePartialBulkPatch]
+  );
+
+  // Restore previous patched fields across all affected floors (null -> cleared in Firestore)
+  const handleUndoLastBulk = useCallback(async () => {
+    if (!lastBulkUndo || !user || undoBusy) return;
+    setUndoBusy(true);
+    setSyncLabel('Undoing bulk change...');
+    const nowIso = new Date().toISOString();
+
+    try {
+      const localEditsDelta: Record<string, Record<string, WorkstationEditRecord>> = {};
+
+      for (const floorSnap of lastBulkUndo.floors) {
+        const floor = floors.find((f) => f.id === floorSnap.floorId);
+        const existingMap = cloudEditsByFloor[floorSnap.floorId] || {};
+        const existingDocKeys = new Set(Object.keys(existingMap));
+        const items: {
+          cellKey: string;
+          patch: BulkCellPatch;
+          fallbackEdit?: WorkstationEditRecord;
+        }[] = [];
+        const floorDelta: Record<string, WorkstationEditRecord> = {};
+
+        for (const [cellKey, prevPatch] of Object.entries(floorSnap.previousCellsById)) {
+          const cell = floor?.cells.get(cellKey);
+          const fallbackEdit =
+            existingMap[cellKey] || (cell ? cellToFallbackEdit(cell, nowIso) : undefined);
+          items.push({ cellKey, patch: prevPatch, fallbackEdit });
+          if (fallbackEdit) {
+            floorDelta[cellKey] = applyBulkPatchToEditRecord(fallbackEdit, prevPatch, nowIso);
+          }
+        }
+
+        if (items.length === 0) continue;
+
+        await patchCloudFloorCells({
+          floorId: floorSnap.floorId,
+          floorName: floorSnap.floorName,
+          offset: floorSnap.offset,
+          rowCount: floorSnap.rowCount,
+          colCount: floorSnap.colCount,
+          ensureFloorMeta: !cloudFloorIds.has(floorSnap.floorId),
+          existingDocKeys,
+          items,
+        });
+        localEditsDelta[floorSnap.floorId] = floorDelta;
+      }
+
+      setCloudEditsByFloor((prev) => {
+        const next = { ...prev };
+        for (const [fId, delta] of Object.entries(localEditsDelta)) {
+          next[fId] = { ...(prev[fId] || {}), ...delta };
+        }
+        return next;
+      });
+
+      const restoredCount = lastBulkUndo.totalCount;
+      setLastBulkUndo(null);
+      setCloudError(null);
+      setSyncLabel('Live · Shared workspace');
+      showToast(`Undid last bulk change (${restoredCount} station${restoredCount === 1 ? '' : 's'})`);
+    } catch (err) {
+      setCloudError(parseCloudError(err));
+      setSyncLabel('Firestore write failed');
+      showToast('Failed to undo bulk change in Firestore');
+    } finally {
+      setUndoBusy(false);
+    }
+  }, [lastBulkUndo, user, undoBusy, floors, cloudEditsByFloor, cloudFloorIds, showToast]);
+
+  // Bulk apply or clear custom highlight color across matched search cells (partial patch + Undo)
   const handleBulkColorMatches = useCallback(
     async (color: string | null) => {
       if (!activeFloor || !user || searchMatchKeys.length === 0) return;
-      const validHex = color ? normalizeHexColor(color) : undefined;
-      const now = new Date().toISOString();
-      const updates: Record<string, WorkstationEditRecord> = {};
+      const validHex = color ? normalizeHexColor(color) : null;
+      const targetsByFloor = new Map<string, string[]>([[activeFloor.id, searchMatchKeys]]);
+      await executePartialBulkPatch({
+        targetsByFloor,
+        patch: { customColor: validHex ?? null },
+        enabledFields: ['customColor'],
+        description: validHex ? `Applied ${validHex}` : 'Cleared custom color',
+      });
+    },
+    [activeFloor, user, searchMatchKeys, executePartialBulkPatch]
+  );
 
-      for (const key of searchMatchKeys) {
-        const cell = activeFloor.cells.get(key);
-        if (!cell) continue;
-        updates[key] = {
-          row: cell.row,
-          col: cell.col,
-          portNumber: cell.portNumber,
-          pcName: cell.pcName,
-          stationType: cell.stationType,
-          ...(validHex ? { customColor: validHex } : {}),
-          zone: cell.zone,
-          notes: cell.notes,
-          assets: cloneAssets(cell.assets),
-          updatedAt: now,
-        };
-      }
+  // Bulk apply or clear headset model across matched search cells (partial patch + Undo)
+  const handleBulkSetHeadsetModel = useCallback(
+    async (model: string | null) => {
+      if (!activeFloor || !user || searchMatchKeys.length === 0) return;
+      const trimmedModel = model
+        ? clampString(model, VALIDATION_LIMITS.headsetModelMaxLength)
+        : null;
+      const targetsByFloor = new Map<string, string[]>([[activeFloor.id, searchMatchKeys]]);
+      await executePartialBulkPatch({
+        targetsByFloor,
+        patch: { headsetModel: trimmedModel || null },
+        enabledFields: ['headsetModel'],
+        description: trimmedModel
+          ? `Set headset model "${trimmedModel}"`
+          : 'Cleared headset model',
+      });
+    },
+    [activeFloor, user, searchMatchKeys, executePartialBulkPatch]
+  );
 
-      const count = Object.keys(updates).length;
-      if (count === 0) return;
+  // Commit non-destructive coordinate-free headset map import updates to shared workspace
+  const handleApplyHeadsetImport = useCallback(
+    async (
+      updates: Record<string, WorkstationEditRecord>,
+      matchedCount: number,
+      missingModelCount: number
+    ) => {
+      if (!activeFloor || !user || matchedCount === 0) return;
 
-      const actionLabel = validHex
-        ? `Applied ${validHex} to ${count} matched cell${count === 1 ? '' : 's'}`
-        : `Cleared custom color on ${count} matched cell${count === 1 ? '' : 's'}`;
-
-      setSyncLabel('Saving...');
+      setSyncLabel('Saving headset updates...');
       try {
         await saveCloudBulkEdits({
           floorId: activeFloor.id,
@@ -694,14 +1216,19 @@ export default function App() {
         }));
         setCloudError(null);
         setSyncLabel('Live · Shared workspace');
-        showToast(`${actionLabel} · Shared`);
+        showToast(
+          `Merged ${matchedCount} headset${matchedCount === 1 ? '' : 's'}${
+            missingModelCount > 0 ? ` (${missingModelCount} without model)` : ''
+          } · Shared`
+        );
       } catch (err) {
-        setCloudError(parseCloudError(err));
+        const parsed = parseCloudError(err);
+        setCloudError(parsed);
         setSyncLabel('Firestore write failed');
-        showToast('Failed to update colors in Firestore');
+        throw new Error(`${parsed.title}: ${parsed.message}`);
       }
     },
-    [activeFloor, user, searchMatchKeys, showToast]
+    [activeFloor, user, showToast]
   );
 
   // Rename floor in shared Cloud Firestore workspace
@@ -755,6 +1282,13 @@ export default function App() {
         setCloudEditsByFloor((prev) => {
           const next = { ...prev };
           delete next[floorId];
+          return next;
+        });
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          prev.forEach((id) => {
+            if (parseSelectionId(id).floorId === floorId) next.delete(id);
+          });
           return next;
         });
         if (isShowingDefaults) {
@@ -947,6 +1481,16 @@ export default function App() {
             onPrevMatch={handlePrevMatch}
             onNextMatch={handleNextMatch}
             onBulkColorMatches={handleBulkColorMatches}
+            headsetModels={floorHeadsetModels}
+            onBulkSetHeadsetModel={handleBulkSetHeadsetModel}
+            selectMode={selectMode}
+            onToggleSelectMode={() => setSelectMode((v) => !v)}
+            onSelectSearchMatches={handleSelectSearchMatches}
+            onSelectRange={handleSelectRange}
+            selectedCount={selectedIds.size}
+            undoLabel={lastBulkUndo ? lastBulkUndo.description : null}
+            undoBusy={undoBusy}
+            onUndoLastBulk={handleUndoLastBulk}
             displayMode={displayMode}
             onDisplayModeChange={setDisplayMode}
             statusFilter={statusFilter}
@@ -982,9 +1526,13 @@ export default function App() {
           searchMatches={searchMatchSet}
           activeMatchKey={activeMatchKey}
           selectedCellKey={selectedCellKey}
+          selectMode={selectMode}
+          selectedKeysForFloor={selectedKeysForActiveFloor}
           zoom={zoom}
           onZoomChange={setZoom}
           onSelectCell={handleSelectCell}
+          onToggleSelectCell={handleToggleSelectCell}
+          onDragSelectCells={handleDragSelectCells}
         />
       ) : (
         <div className="flex-1 flex items-center justify-center p-6">
@@ -1046,6 +1594,7 @@ export default function App() {
             col={drawerTarget?.col ?? 0}
             cell={drawerTarget?.cell ?? null}
             zones={activeFloor.zones}
+            headsetModels={floorHeadsetModels}
             onClose={() => setDrawerTarget(null)}
             onSave={handleSaveWorkstation}
           />
@@ -1080,15 +1629,55 @@ export default function App() {
         onClose={() => setImportOpen(false)}
         onImportFloorFiles={handleImportFloorFiles}
         onBulkUpdateAssets={handleBulkUpdateAssets}
+        onApplyHeadsetImport={handleApplyHeadsetImport}
+      />
+
+      <SelectionBar
+        selectedCount={selectedIds.size}
+        floorCount={affectedFloorSummaries.length}
+        selectMode={selectMode}
+        onEditSelected={() => setBulkDrawerOpen(true)}
+        onClearSelection={() => setSelectedIds(new Set())}
+      />
+
+      <BulkEditDrawer
+        open={bulkDrawerOpen}
+        totalCount={selectedIds.size}
+        affectedFloors={affectedFloorSummaries}
+        zones={bulkZones}
+        headsetModels={bulkHeadsetModels}
+        onClose={() => setBulkDrawerOpen(false)}
+        onApply={handleApplyBulkDrawerPatch}
       />
 
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-5 z-50 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-lg shadow-lg pointer-events-none"
+          className={`fixed left-5 z-50 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-lg shadow-lg flex items-center gap-3 transition-all ${
+            selectedIds.size > 0 ? 'bottom-20' : 'bottom-5'
+          }`}
         >
-          {toast}
+          <span>{toast.message}</span>
+          {toast.canUndo && lastBulkUndo && (
+            <button
+              type="button"
+              disabled={undoBusy}
+              onClick={handleUndoLastBulk}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-white text-slate-900 hover:bg-indigo-50 rounded-md transition-colors cursor-pointer disabled:opacity-50"
+            >
+              <RotateCcw className="w-3 h-3" />
+              {undoBusy ? 'Undoing...' : 'Undo'}
+            </button>
+          )}
+          <button
+            type="button"
+            aria-label="Dismiss notification"
+            onClick={() => setToast(null)}
+            className="p-0.5 text-slate-400 hover:text-white rounded cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       )}
     </div>

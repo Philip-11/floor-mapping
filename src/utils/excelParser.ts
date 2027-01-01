@@ -603,6 +603,10 @@ export function buildFloorPlan(params: {
     cell.pcName = edit.pcName;
     cell.stationType = normalizeStationType(edit.stationType);
     cell.customColor = normalizeHexColor(edit.customColor);
+    const editHeadsetModel = edit.headsetModel
+      ? clampString(edit.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+      : undefined;
+    cell.headsetModel = editHeadsetModel || undefined;
     cell.zone = edit.zone;
     cell.notes = edit.notes;
     cell.assets = cloneAssets(edit.assets);
@@ -1240,7 +1244,10 @@ export async function parseBulkAssetFile(
   const buffer = await file.arrayBuffer();
   const wb = XLSX.read(buffer, { type: 'array' });
   const ws = wb.Sheets[wb.SheetNames[0]];
-  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
+  const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, {
+    defval: '',
+    raw: false,
+  });
 
   // Index existing workstations by normalized port and pc name
   const byPort = new Map<string, FloorCell>();
@@ -1306,6 +1313,12 @@ export async function parseBulkAssetFile(
 
     const zoneVal = pick(row, ['zone', 'room', 'area']);
     const notesVal = pick(row, ['notes', 'remarks', 'comment']);
+    const headsetModelVal = pick(row, ['headset_model', 'headset model', 'headsetModel']);
+    const resolvedHeadsetModel = headsetModelVal
+      ? clampString(headsetModelVal, VALIDATION_LIMITS.headsetModelMaxLength)
+      : target.headsetModel
+        ? clampString(target.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+        : undefined;
     const rawColor = pick(row, ['custom_color', 'custom color', 'color', 'highlight']);
     const customColor = rawColor ? normalizeHexColor(rawColor) : normalizeHexColor(target.customColor);
     const rawType = pick(row, ['station_type', 'station type', 'port_type', 'type', 'purpose']).toLowerCase();
@@ -1327,6 +1340,7 @@ export async function parseBulkAssetFile(
       pcName: clampString(pcVal || target.pcName, VALIDATION_LIMITS.pcNameMaxLength),
       stationType,
       ...(customColor ? { customColor } : {}),
+      ...(resolvedHeadsetModel ? { headsetModel: resolvedHeadsetModel } : {}),
       zone: clampString(zoneVal || target.zone, VALIDATION_LIMITS.zoneMaxLength),
       notes: clampString(notesVal || target.notes, VALIDATION_LIMITS.notesMaxLength),
       assets: nextAssets,
@@ -1336,6 +1350,481 @@ export async function parseBulkAssetFile(
   }
 
   return { updates, matched, skipped };
+}
+
+// --- Coordinate-Free Multi-Line Headset Map Importer ---
+
+export interface HeadsetImportMatch {
+  cellKey: string;
+  row: number;
+  col: number;
+  portNumber: string;
+  pcName: string;
+  headsetSerial: string;
+  headsetModel: string;
+  previousSerial: string;
+  previousModel: string;
+  cellRef: string;
+}
+
+export interface HeadsetImportDuplicate {
+  portNumber: string;
+  count: number;
+  serials: string[];
+  cellRefs: string[];
+}
+
+export interface HeadsetImportUnmatched {
+  portNumber: string;
+  headsetSerial: string;
+  headsetModel: string;
+  cellRef: string;
+}
+
+export interface HeadsetImportPreview {
+  fileName: string;
+  sheetName: string;
+  mode: 'multiline' | 'tabular';
+  matched: HeadsetImportMatch[];
+  missingModelCount: number;
+  duplicates: HeadsetImportDuplicate[];
+  unmatched: HeadsetImportUnmatched[];
+  skippedSingleLine: number;
+  totalParsedEntries: number;
+}
+
+interface ParsedHeadsetEntry {
+  rawPort: string;
+  normalizedPort: string;
+  headsetSerial: string;
+  headsetModel: string;
+  cellRef: string;
+}
+
+function indexToExcelCol(colIdx: number): string {
+  let s = '';
+  let n = colIdx + 1;
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    s = String.fromCharCode(65 + rem) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
+}
+
+function formatNumberWithExcelNumFmt(num: number, numFmt?: string): string {
+  const raw = String(num);
+  // Preserve explicit zero-padding formats like "00000000000"
+  if (typeof numFmt === 'string' && /^0+$/.test(numFmt.trim()) && Number.isInteger(num) && num >= 0) {
+    return raw.padStart(numFmt.trim().length, '0');
+  }
+  return raw;
+}
+
+function extractExcelJSCellMultilineText(cell: ExcelJS.Cell): string {
+  const val = cell.value;
+  if (val == null) return '';
+  if (typeof val === 'string') {
+    return val.replace(/^\uFEFF/, '').replace(/\u00A0/g, ' ');
+  }
+  if (typeof val === 'number') {
+    return formatNumberWithExcelNumFmt(val, cell.numFmt);
+  }
+  if (typeof val === 'boolean') {
+    return String(val);
+  }
+  if (typeof val === 'object') {
+    if ('richText' in val && Array.isArray(val.richText)) {
+      return val.richText
+        .map((part) => part.text)
+        .join('')
+        .replace(/^\uFEFF/, '')
+        .replace(/\u00A0/g, ' ');
+    }
+    if ('text' in val && val.text != null) {
+      return String(val.text).replace(/^\uFEFF/, '').replace(/\u00A0/g, ' ');
+    }
+    if ('result' in val && val.result != null) {
+      if (typeof val.result === 'number') {
+        return formatNumberWithExcelNumFmt(val.result, cell.numFmt);
+      }
+      return String(val.result).replace(/^\uFEFF/, '').replace(/\u00A0/g, ' ');
+    }
+  }
+  return String(cell.text || '').replace(/^\uFEFF/, '').replace(/\u00A0/g, ' ');
+}
+
+function parseCSVMultilineCells(text: string): string[][] {
+  const stripped = text.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    const next = stripped[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        field += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        field += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(field.replace(/\u00A0/g, ' '));
+        field = '';
+      } else if (ch === '\r' && next === '\n') {
+        row.push(field.replace(/\u00A0/g, ' '));
+        rows.push(row);
+        row = [];
+        field = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        row.push(field.replace(/\u00A0/g, ' '));
+        rows.push(row);
+        row = [];
+        field = '';
+      } else {
+        field += ch;
+      }
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field.replace(/\u00A0/g, ' '));
+    rows.push(row);
+  }
+  return rows;
+}
+
+function parseMultilineHeadsetCell(raw: string): {
+  portNumber: string;
+  headsetSerial: string;
+  headsetModel: string;
+} | null {
+  const lines = raw
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.replace(/\u00A0/g, ' ').trim())
+    .filter((line) => line.length > 0);
+
+  if (lines.length < 2) return null;
+
+  const portNumber = clampString(lines[0], VALIDATION_LIMITS.portNumberMaxLength);
+  const headsetSerial = clampString(String(lines[1]), VALIDATION_LIMITS.assetFieldMaxLength);
+  const headsetModel =
+    lines.length >= 3 ? clampString(lines[2], VALIDATION_LIMITS.headsetModelMaxLength) : '';
+
+  if (!portNumber || !headsetSerial) return null;
+  return { portNumber, headsetSerial, headsetModel };
+}
+
+function buildHeadsetImportPreview(params: {
+  fileName: string;
+  sheetName: string;
+  mode: 'multiline' | 'tabular';
+  entries: ParsedHeadsetEntry[];
+  skippedSingleLine: number;
+  floor: FloorPlan;
+}): HeadsetImportPreview {
+  const { fileName, sheetName, mode, entries, skippedSingleLine, floor } = params;
+
+  const byPort = new Map<string, FloorCell>();
+  floor.cells.forEach((cell) => {
+    if (cell.kind !== 'workstation') return;
+    const norm = cell.portNumber.trim().toUpperCase();
+    if (norm) byPort.set(norm, cell);
+  });
+
+  // Track duplicates across the sheet by normalized port_number
+  const occurrencesByPort = new Map<string, ParsedHeadsetEntry[]>();
+  for (const entry of entries) {
+    const list = occurrencesByPort.get(entry.normalizedPort) || [];
+    list.push(entry);
+    occurrencesByPort.set(entry.normalizedPort, list);
+  }
+
+  const duplicates: HeadsetImportDuplicate[] = [];
+  const matched: HeadsetImportMatch[] = [];
+  const unmatched: HeadsetImportUnmatched[] = [];
+  let missingModelCount = 0;
+
+  occurrencesByPort.forEach((list, normalizedPort) => {
+    if (list.length > 1) {
+      duplicates.push({
+        portNumber: list[0].rawPort,
+        count: list.length,
+        serials: list.map((e) => e.headsetSerial),
+        cellRefs: list.map((e) => e.cellRef),
+      });
+    }
+
+    // Use the latest occurrence if duplicated
+    const chosen = list[list.length - 1];
+    const target = byPort.get(normalizedPort);
+    if (target) {
+      if (!chosen.headsetModel) missingModelCount++;
+      matched.push({
+        cellKey: target.key,
+        row: target.row,
+        col: target.col,
+        portNumber: target.portNumber,
+        pcName: target.pcName,
+        headsetSerial: String(chosen.headsetSerial),
+        headsetModel: chosen.headsetModel,
+        previousSerial: target.assets.headset.serial || '',
+        previousModel: target.headsetModel || '',
+        cellRef: chosen.cellRef,
+      });
+    } else {
+      unmatched.push({
+        portNumber: chosen.rawPort,
+        headsetSerial: String(chosen.headsetSerial),
+        headsetModel: chosen.headsetModel,
+        cellRef: chosen.cellRef,
+      });
+    }
+  });
+
+  matched.sort((a, b) => a.row - b.row || a.col - b.col);
+  duplicates.sort((a, b) => a.portNumber.localeCompare(b.portNumber));
+  unmatched.sort((a, b) => a.portNumber.localeCompare(b.portNumber));
+
+  return {
+    fileName,
+    sheetName,
+    mode,
+    matched,
+    missingModelCount,
+    duplicates,
+    unmatched,
+    skippedSingleLine,
+    totalParsedEntries: entries.length,
+  };
+}
+
+function tryExtractTabularHeadsetEntries(
+  grid: string[][],
+  sheetPrefix: string
+): ParsedHeadsetEntry[] | null {
+  let headerRowIdx = -1;
+  let portColIdx = -1;
+  let serialColIdx = -1;
+  let modelColIdx = -1;
+
+  const normKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  for (let r = 0; r < Math.min(grid.length, 10); r++) {
+    const row = grid[r] || [];
+    let pCol = -1;
+    let sCol = -1;
+    let mCol = -1;
+    for (let c = 0; c < row.length; c++) {
+      const k = normKey(String(row[c] ?? ''));
+      if (pCol === -1 && (k === 'portnumber' || k === 'port' || k === 'jack' || k === 'drop')) {
+        pCol = c;
+      } else if (
+        sCol === -1 &&
+        (k === 'headsetserial' || k === 'headsetsn' || k === 'serialnumber' || k === 'serial')
+      ) {
+        sCol = c;
+      } else if (mCol === -1 && (k === 'headsetmodel' || k === 'model')) {
+        mCol = c;
+      }
+    }
+    if (pCol !== -1 && sCol !== -1) {
+      headerRowIdx = r;
+      portColIdx = pCol;
+      serialColIdx = sCol;
+      modelColIdx = mCol;
+      break;
+    }
+  }
+
+  if (headerRowIdx === -1) return null;
+
+  const entries: ParsedHeadsetEntry[] = [];
+  for (let r = headerRowIdx + 1; r < grid.length; r++) {
+    const row = grid[r] || [];
+    const rawPort = clampString(String(row[portColIdx] ?? ''), VALIDATION_LIMITS.portNumberMaxLength);
+    const serial = clampString(String(row[serialColIdx] ?? ''), VALIDATION_LIMITS.assetFieldMaxLength);
+    const model =
+      modelColIdx !== -1
+        ? clampString(String(row[modelColIdx] ?? ''), VALIDATION_LIMITS.headsetModelMaxLength)
+        : '';
+    if (!rawPort || !serial) continue;
+    entries.push({
+      rawPort,
+      normalizedPort: rawPort.trim().toUpperCase(),
+      headsetSerial: serial,
+      headsetModel: model,
+      cellRef: `${sheetPrefix}Row ${r + 1}`,
+    });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+export async function parseHeadsetMapFile(
+  file: File,
+  floor: FloorPlan
+): Promise<HeadsetImportPreview> {
+  const ext = file.name.toLowerCase().split('.').pop();
+  const sheets: { name: string; grid: string[][] }[] = [];
+
+  if (ext === 'csv') {
+    const text = await file.text();
+    const grid = parseCSVMultilineCells(text);
+    sheets.push({ name: file.name, grid });
+  } else if (ext === 'xlsx') {
+    const buffer = await file.arrayBuffer();
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(buffer);
+    wb.eachSheet((ws) => {
+      const grid: string[][] = [];
+      for (let r = 1; r <= ws.rowCount; r++) {
+        const row = ws.getRow(r);
+        const out: string[] = [];
+        for (let c = 1; c <= ws.columnCount; c++) {
+          const cell = row.getCell(c);
+          out.push(extractExcelJSCellMultilineText(cell));
+        }
+        grid.push(out);
+      }
+      if (grid.length > 0) sheets.push({ name: ws.name.trim(), grid });
+    });
+  } else if (ext === 'xls') {
+    const buffer = await file.arrayBuffer();
+    const wb = XLSX.read(buffer, { type: 'array' });
+    for (const name of wb.SheetNames) {
+      const ws = wb.Sheets[name];
+      const aoa = XLSX.utils.sheet_to_json<string[]>(ws, {
+        header: 1,
+        defval: '',
+        raw: false,
+      });
+      sheets.push({
+        name,
+        grid: aoa.map((r) => r.map((v) => String(v ?? '').replace(/\u00A0/g, ' '))),
+      });
+    }
+  } else {
+    throw new Error('Unsupported file format. Please upload an .xlsx, .xls, or .csv file.');
+  }
+
+  if (sheets.length === 0) {
+    throw new Error('No worksheets or rows found in the uploaded file.');
+  }
+
+  const multilineEntries: ParsedHeadsetEntry[] = [];
+  let skippedSingleLine = 0;
+  const multiSheet = sheets.length > 1;
+
+  for (const sheet of sheets) {
+    const sheetPrefix = multiSheet ? `${sheet.name}!` : '';
+    for (let r = 0; r < sheet.grid.length; r++) {
+      const row = sheet.grid[r] || [];
+      for (let c = 0; c < row.length; c++) {
+        const raw = row[c];
+        if (!raw || !raw.trim()) continue;
+        const parsed = parseMultilineHeadsetCell(raw);
+        const ref = `${sheetPrefix}${indexToExcelCol(c)}${r + 1}`;
+        if (!parsed) {
+          skippedSingleLine++;
+          continue;
+        }
+        multilineEntries.push({
+          rawPort: parsed.portNumber,
+          normalizedPort: parsed.portNumber.trim().toUpperCase(),
+          headsetSerial: String(parsed.headsetSerial),
+          headsetModel: parsed.headsetModel,
+          cellRef: ref,
+        });
+      }
+    }
+  }
+
+  const sheetSummaryName = multiSheet ? `${sheets.length} sheets` : sheets[0].name;
+
+  if (multilineEntries.length > 0) {
+    return buildHeadsetImportPreview({
+      fileName: file.name,
+      sheetName: sheetSummaryName,
+      mode: 'multiline',
+      entries: multilineEntries,
+      skippedSingleLine,
+      floor,
+    });
+  }
+
+  // Fallback: handle tabular CSV/XLSX (e.g., exported Asset Details with port_number & headset_serial)
+  for (const sheet of sheets) {
+    const sheetPrefix = multiSheet ? `${sheet.name}!` : '';
+    const tabular = tryExtractTabularHeadsetEntries(sheet.grid, sheetPrefix);
+    if (tabular && tabular.length > 0) {
+      return buildHeadsetImportPreview({
+        fileName: file.name,
+        sheetName: sheet.name,
+        mode: 'tabular',
+        entries: tabular,
+        skippedSingleLine: 0,
+        floor,
+      });
+    }
+  }
+
+  throw new Error(
+    'No multi-line headset cells found. Format each cell as: Line 1 = port number, Line 2 = headset serial, Line 3 (optional) = model.'
+  );
+}
+
+/**
+ * Builds non-destructive workstation updates merging ONLY headsetSerial and headsetModel
+ * while leaving pcName, stationType, customColor, zone, notes, and all other assets intact.
+ */
+export function buildHeadsetMergeUpdates(
+  preview: HeadsetImportPreview,
+  floor: FloorPlan
+): Record<string, WorkstationEditRecord> {
+  const now = new Date().toISOString();
+  const updates: Record<string, WorkstationEditRecord> = {};
+
+  for (const match of preview.matched) {
+    const existing = floor.cells.get(match.cellKey);
+    if (!existing) continue;
+
+    const nextAssets = cloneAssets(existing.assets);
+    nextAssets.headset.serial = clampString(
+      String(match.headsetSerial),
+      VALIDATION_LIMITS.assetFieldMaxLength
+    );
+
+    const customHex = normalizeHexColor(existing.customColor);
+    const resolvedModel = match.headsetModel
+      ? clampString(match.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+      : existing.headsetModel
+        ? clampString(existing.headsetModel, VALIDATION_LIMITS.headsetModelMaxLength)
+        : undefined;
+
+    updates[existing.key] = {
+      row: existing.row,
+      col: existing.col,
+      portNumber: existing.portNumber,
+      pcName: existing.pcName,
+      stationType: existing.stationType,
+      ...(customHex ? { customColor: customHex } : {}),
+      ...(resolvedModel ? { headsetModel: resolvedModel } : {}),
+      zone: existing.zone,
+      notes: existing.notes,
+      assets: nextAssets,
+      updatedAt: now,
+    };
+  }
+
+  return updates;
 }
 
 // --- Export helpers (CSV & multi-sheet XLSX preserving exact floor layout) ---
@@ -1360,8 +1849,11 @@ function buildInventoryRows(floor: FloorPlan): Record<string, string | number>[]
       notes: ws.notes,
     };
     for (const f of ASSET_FIELDS) {
-      out[`${f.key}_serial`] = ws.assets[f.key].serial;
-      out[`${f.key}_tag`] = ws.assets[f.key].tag;
+      out[`${f.key}_serial`] = String(ws.assets[f.key].serial ?? '');
+      if (f.key === 'headset') {
+        out.headset_model = ws.headsetModel || '';
+      }
+      out[`${f.key}_tag`] = String(ws.assets[f.key].tag ?? '');
     }
     return out;
   });
@@ -1627,6 +2119,9 @@ export async function exportFloorAsStyledXLSX(
   ];
   for (const f of ASSET_FIELDS) {
     headers.push({ header: `${f.label} Serial`, key: `${f.key}_serial`, width: 20 });
+    if (f.key === 'headset') {
+      headers.push({ header: 'Headset Model', key: 'headset_model', width: 16 });
+    }
     headers.push({ header: `${f.label} Asset Tag`, key: `${f.key}_tag`, width: 18 });
   }
   detailsWs.columns = headers;
@@ -1651,6 +2146,17 @@ export async function exportFloorAsStyledXLSX(
   const inventoryRows = buildInventoryRows(floor);
   inventoryRows.forEach((rec) => {
     const row = detailsWs.addRow(rec);
+
+    // Enforce Text (@) format on all serial & asset tag cells so leading zeros survive in Excel
+    for (const f of ASSET_FIELDS) {
+      const serialCell = row.getCell(`${f.key}_serial`);
+      serialCell.value = String(rec[`${f.key}_serial`] ?? '');
+      serialCell.numFmt = '@';
+      const tagCell = row.getCell(`${f.key}_tag`);
+      tagCell.value = String(rec[`${f.key}_tag`] ?? '');
+      tagCell.numFmt = '@';
+    }
+
     const stationType = normalizeStationType(rec.station_type);
     const status = String(rec.status || '');
     const customHex = normalizeHexColor(rec.custom_color);

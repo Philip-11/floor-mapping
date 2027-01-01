@@ -106,6 +106,7 @@ service cloud.firestore {
         && isBoundedString(data.monitor2Serial, 80)
         && isBoundedString(data.monitor2Tag, 80)
         && isBoundedString(data.headsetSerial, 80)
+        && (!('headsetModel' in data) || isBoundedString(data.headsetModel, 80))
         && isBoundedString(data.headsetTag, 80)
         && isBoundedString(data.mouseSerial, 80)
         && isBoundedString(data.mouseTag, 80)
@@ -225,7 +226,7 @@ service cloud.firestore {
             'cpuSerial', 'cpuTag',
             'monitor1Serial', 'monitor1Tag',
             'monitor2Serial', 'monitor2Tag',
-            'headsetSerial', 'headsetTag',
+            'headsetSerial', 'headsetModel', 'headsetTag',
             'mouseSerial', 'mouseTag',
             'keyboardSerial', 'keyboardTag',
             'updatedAt'
@@ -236,7 +237,7 @@ service cloud.firestore {
             'cpuSerial', 'cpuTag',
             'monitor1Serial', 'monitor1Tag',
             'monitor2Serial', 'monitor2Tag',
-            'headsetSerial', 'headsetTag',
+            'headsetSerial', 'headsetModel', 'headsetTag',
             'mouseSerial', 'mouseTag',
             'keyboardSerial', 'keyboardTag',
             'updatedAt'
@@ -262,7 +263,7 @@ service cloud.firestore {
             'cpuSerial', 'cpuTag',
             'monitor1Serial', 'monitor1Tag',
             'monitor2Serial', 'monitor2Tag',
-            'headsetSerial', 'headsetTag',
+            'headsetSerial', 'headsetModel', 'headsetTag',
             'mouseSerial', 'mouseTag',
             'keyboardSerial', 'keyboardTag',
             'updatedAt'

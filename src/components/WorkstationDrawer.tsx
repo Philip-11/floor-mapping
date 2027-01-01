@@ -44,6 +44,7 @@ interface WorkstationDrawerProps {
   col: number;
   cell: FloorCell | null;
   zones: string[];
+  headsetModels: string[];
   onClose: () => void;
   onSave: (edit: WorkstationEditRecord) => Promise<void>;
 }
@@ -85,6 +86,7 @@ export function WorkstationDrawer({
   col,
   cell,
   zones,
+  headsetModels,
   onClose,
   onSave,
 }: WorkstationDrawerProps) {
@@ -92,6 +94,7 @@ export function WorkstationDrawer({
   const [pcName, setPcName] = useState('');
   const [stationType, setStationType] = useState<StationType>('agent');
   const [customColor, setCustomColor] = useState<string>('');
+  const [headsetModel, setHeadsetModel] = useState('');
   const [zone, setZone] = useState('');
   const [notes, setNotes] = useState('');
   const [assets, setAssets] = useState<AssetRecord>(createEmptyAssets());
@@ -105,6 +108,7 @@ export function WorkstationDrawer({
     setPcName(cell?.pcName || '');
     setStationType(initialType);
     setCustomColor(normalizeHexColor(cell?.customColor) || '');
+    setHeadsetModel(cell?.headsetModel || '');
     setZone(cell?.zone || '');
     setNotes(cell?.notes || '');
     setAssets(cell?.assets ? cloneAssets(cell.assets) : createEmptyAssets());
@@ -156,12 +160,14 @@ export function WorkstationDrawer({
 
   const handleClearAssets = () => {
     setAssets(createEmptyAssets());
+    setHeadsetModel('');
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     const validColor = normalizeHexColor(customColor);
+    const trimmedModel = clampString(headsetModel, VALIDATION_LIMITS.headsetModelMaxLength);
     try {
       await onSave({
         row,
@@ -170,6 +176,7 @@ export function WorkstationDrawer({
         pcName: clampString(pcName, VALIDATION_LIMITS.pcNameMaxLength),
         stationType,
         ...(validColor ? { customColor: validColor } : {}),
+        ...(trimmedModel ? { headsetModel: trimmedModel } : {}),
         zone: clampString(zone, VALIDATION_LIMITS.zoneMaxLength),
         notes: clampString(notes, VALIDATION_LIMITS.notesMaxLength),
         assets: cloneAssets(assets),
@@ -181,6 +188,63 @@ export function WorkstationDrawer({
   };
 
   const activeHex = normalizeHexColor(customColor);
+
+  const renderHeadsetModelControls = (idPrefix: string) => (
+    <div className="pl-6 pt-1 space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <label
+          htmlFor={`${idPrefix}-headset-model`}
+          className="block text-[11px] text-slate-500"
+        >
+          Headset Model
+        </label>
+        {headsetModel && (
+          <button
+            type="button"
+            onClick={() => setHeadsetModel('')}
+            className="text-[10.5px] text-slate-400 hover:text-slate-700 cursor-pointer"
+          >
+            Clear
+          </button>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {headsetModels.map((model) => {
+          const active = headsetModel.trim().toLowerCase() === model.toLowerCase();
+          return (
+            <button
+              key={model}
+              type="button"
+              onClick={() => setHeadsetModel(active ? '' : model)}
+              className={`px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors cursor-pointer ${
+                active
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              {model}
+            </button>
+          );
+        })}
+      </div>
+      <input
+        id={`${idPrefix}-headset-model`}
+        type="text"
+        list="headset-model-suggestions"
+        value={headsetModel}
+        onChange={(e) =>
+          setHeadsetModel(e.target.value.slice(0, VALIDATION_LIMITS.headsetModelMaxLength))
+        }
+        placeholder="Custom model (e.g. NC, Engage, USB)"
+        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500"
+      />
+      <datalist id="headset-model-suggestions">
+        {headsetModels.map((m) => (
+          <option key={m} value={m} />
+        ))}
+      </datalist>
+    </div>
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end">
@@ -530,6 +594,7 @@ export function WorkstationDrawer({
                               />
                             </div>
                           </div>
+                          {field.key === 'headset' && renderHeadsetModelControls('opt')}
                         </div>
                       );
                     })}
@@ -596,6 +661,7 @@ export function WorkstationDrawer({
                           />
                         </div>
                       </div>
+                      {field.key === 'headset' && renderHeadsetModelControls('ws')}
                     </div>
                   );
                 })}

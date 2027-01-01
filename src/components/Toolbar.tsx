@@ -1,11 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  BoxSelect,
+  CheckSquare,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Download,
   FileSpreadsheet,
   FileText,
+  Hash,
+  Headphones,
   Layers,
   Palette,
   RotateCcw,
@@ -14,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   PRESET_CELL_COLORS,
+  VALIDATION_LIMITS,
   type DisplayMode,
   type StatusFilter,
 } from '../types/floorplan';
@@ -39,6 +44,16 @@ interface ToolbarProps {
   onPrevMatch: () => void;
   onNextMatch: () => void;
   onBulkColorMatches: (color: string | null) => Promise<void>;
+  headsetModels: string[];
+  onBulkSetHeadsetModel: (model: string | null) => Promise<void>;
+  selectMode: boolean;
+  onToggleSelectMode: () => void;
+  onSelectSearchMatches: () => void;
+  onSelectRange: (params: { start: string; end: string; prefix?: string; additive?: boolean }) => number;
+  selectedCount: number;
+  undoLabel?: string | null;
+  undoBusy?: boolean;
+  onUndoLastBulk?: () => void;
   displayMode: DisplayMode;
   onDisplayModeChange: (mode: DisplayMode) => void;
   statusFilter: StatusFilter;
@@ -63,6 +78,16 @@ export function Toolbar({
   onPrevMatch,
   onNextMatch,
   onBulkColorMatches,
+  headsetModels,
+  onBulkSetHeadsetModel,
+  selectMode,
+  onToggleSelectMode,
+  onSelectSearchMatches,
+  onSelectRange,
+  selectedCount,
+  undoLabel = null,
+  undoBusy = false,
+  onUndoLastBulk,
   displayMode,
   onDisplayModeChange,
   statusFilter,
@@ -80,9 +105,20 @@ export function Toolbar({
   const [colorMenuOpen, setColorMenuOpen] = useState(false);
   const [pickedHex, setPickedHex] = useState('#FEF08A');
   const [coloringBusy, setColoringBusy] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [customModel, setCustomModel] = useState('');
+  const [modelBusy, setModelBusy] = useState(false);
+  const [rangeMenuOpen, setRangeMenuOpen] = useState(false);
+  const [rangeStart, setRangeStart] = useState('');
+  const [rangeEnd, setRangeEnd] = useState('');
+  const [rangePrefix, setRangePrefix] = useState('');
+  const [rangeAdditive, setRangeAdditive] = useState(true);
+  const [rangeFeedback, setRangeFeedback] = useState<string | null>(null);
 
   const exportRef = useRef<HTMLDivElement>(null);
   const colorMenuRef = useRef<HTMLDivElement>(null);
+  const modelMenuRef = useRef<HTMLDivElement>(null);
+  const rangeMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -92,6 +128,12 @@ export function Toolbar({
       if (colorMenuRef.current && !colorMenuRef.current.contains(e.target as Node)) {
         setColorMenuOpen(false);
       }
+      if (modelMenuRef.current && !modelMenuRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+      if (rangeMenuRef.current && !rangeMenuRef.current.contains(e.target as Node)) {
+        setRangeMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDocClick);
     return () => document.removeEventListener('mousedown', onDocClick);
@@ -100,6 +142,7 @@ export function Toolbar({
   useEffect(() => {
     if (matchCount === 0 || !searchQuery.trim()) {
       setColorMenuOpen(false);
+      setModelMenuOpen(false);
     }
   }, [matchCount, searchQuery]);
 
@@ -110,6 +153,17 @@ export function Toolbar({
       setColorMenuOpen(false);
     } finally {
       setColoringBusy(false);
+    }
+  };
+
+  const applyBulkHeadsetModel = async (model: string | null) => {
+    setModelBusy(true);
+    try {
+      await onBulkSetHeadsetModel(model);
+      setModelMenuOpen(false);
+      setCustomModel('');
+    } finally {
+      setModelBusy(false);
     }
   };
 
@@ -140,7 +194,7 @@ export function Toolbar({
                   onSearchChange('');
                 }
               }}
-              placeholder="Search port, PC, serial, note..."
+              placeholder="Search port, PC, headset, note..."
               className="w-56 sm:w-64 pl-9 pr-[72px] py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 transition-all"
             />
             {searchQuery && (
@@ -288,6 +342,292 @@ export function Toolbar({
                 </div>
               )}
             </div>
+          )}
+
+          {/* Bulk Headset Model popover (visible only when search has matches) */}
+          {searchQuery.trim().length > 0 && matchCount > 0 && (
+            <div ref={modelMenuRef} className="relative">
+              <button
+                type="button"
+                disabled={modelBusy}
+                onClick={() => setModelMenuOpen((o) => !o)}
+                title={`Bulk-set headset model on all ${matchCount} matched cells`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  modelMenuOpen
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <Headphones className="w-3.5 h-3.5" />
+                Headset Model
+              </button>
+
+              {modelMenuOpen && (
+                <div
+                  role="dialog"
+                  aria-label="Set headset model on matched cells"
+                  className="absolute left-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl p-3 z-50 space-y-3"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-slate-900 tabular-nums">
+                      Model for {matchCount} match{matchCount === 1 ? '' : 'es'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setModelMenuOpen(false)}
+                      aria-label="Close headset model menu"
+                      className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {headsetModels.map((model) => (
+                      <button
+                        key={model}
+                        type="button"
+                        disabled={modelBusy}
+                        onClick={() => applyBulkHeadsetModel(model)}
+                        className="px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-md hover:bg-slate-900 hover:text-white hover:border-slate-900 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {model}
+                      </button>
+                    ))}
+                  </div>
+
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const trimmed = customModel.trim();
+                      if (trimmed) applyBulkHeadsetModel(trimmed);
+                    }}
+                    className="flex items-center gap-1.5 pt-1 border-t border-slate-100"
+                  >
+                    <input
+                      type="text"
+                      value={customModel}
+                      onChange={(e) =>
+                        setCustomModel(
+                          e.target.value.slice(0, VALIDATION_LIMITS.headsetModelMaxLength)
+                        )
+                      }
+                      placeholder="Custom model..."
+                      className="flex-1 min-w-0 px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:bg-white focus:border-blue-500"
+                    />
+                    <button
+                      type="submit"
+                      disabled={modelBusy || !customModel.trim()}
+                      className="px-2.5 py-1 text-xs font-semibold text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                    >
+                      Apply
+                    </button>
+                  </form>
+
+                  <button
+                    type="button"
+                    disabled={modelBusy}
+                    onClick={() => applyBulkHeadsetModel(null)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 bg-slate-50 border border-slate-200 rounded-lg hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Clear Model on Matches
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Select search matches into multi-select set */}
+          {searchQuery.trim().length > 0 && matchCount > 0 && (
+            <button
+              type="button"
+              onClick={onSelectSearchMatches}
+              title={`Add all ${matchCount} search match${matchCount === 1 ? '' : 'es'} to your multi-selection`}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <CheckSquare className="w-3.5 h-3.5" />
+              Select Matches
+            </button>
+          )}
+        </div>
+
+        {/* Multi-select mode toggle + Select Range helper */}
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onToggleSelectMode}
+            aria-pressed={selectMode}
+            title={
+              selectMode
+                ? 'Exit Select Mode (click to resume panning & single-station drawer)'
+                : 'Enter Select Mode (click or drag a box to select multiple stations; Shift+Click always works)'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              selectMode
+                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <BoxSelect className="w-3.5 h-3.5" />
+            Select
+            {selectedCount > 0 && (
+              <span
+                className={`ml-0.5 px-1.5 py-0.2 rounded text-[10.5px] font-mono tabular-nums ${
+                  selectMode ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-700'
+                }`}
+              >
+                {selectedCount}
+              </span>
+            )}
+          </button>
+
+          <div ref={rangeMenuRef} className="relative">
+            <button
+              type="button"
+              onClick={() => {
+                setRangeMenuOpen((o) => !o);
+                setRangeFeedback(null);
+              }}
+              title="Select a numeric port range on the current floor"
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                rangeMenuOpen
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+            >
+              <Hash className="w-3.5 h-3.5" />
+              Range
+            </button>
+
+            {rangeMenuOpen && (
+              <form
+                role="dialog"
+                aria-label="Select port number range"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const count = onSelectRange({
+                    start: rangeStart,
+                    end: rangeEnd,
+                    prefix: rangePrefix,
+                    additive: rangeAdditive,
+                  });
+                  if (count === 0) {
+                    setRangeFeedback(`No matching ports found on ${activeFloorName}.`);
+                  } else {
+                    setRangeFeedback(
+                      `Selected ${count} station${count === 1 ? '' : 's'} on ${activeFloorName}.`
+                    );
+                    window.setTimeout(() => {
+                      setRangeMenuOpen(false);
+                      setRangeFeedback(null);
+                    }, 700);
+                  }
+                }}
+                className="absolute left-0 mt-1.5 w-64 bg-white border border-slate-200 rounded-xl shadow-xl p-3 z-50 space-y-2.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-900">
+                    Select range ({activeFloorName})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setRangeMenuOpen(false)}
+                    aria-label="Close range menu"
+                    className="p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-[10.5px] font-medium text-slate-500 mb-0.5">
+                      Start port
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={rangeStart}
+                      onChange={(e) => {
+                        setRangeStart(e.target.value);
+                        setRangeFeedback(null);
+                      }}
+                      placeholder="e.g. D-101"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-medium text-slate-500 mb-0.5">
+                      End port
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={rangeEnd}
+                      onChange={(e) => {
+                        setRangeEnd(e.target.value);
+                        setRangeFeedback(null);
+                      }}
+                      placeholder="e.g. D-150"
+                      className="w-full px-2.5 py-1.5 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10.5px] font-medium text-slate-500 mb-0.5">
+                    Prefix filter (optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={rangePrefix}
+                    onChange={(e) => {
+                      setRangePrefix(e.target.value);
+                      setRangeFeedback(null);
+                    }}
+                    placeholder="Auto (e.g. D-)"
+                    className="w-full px-2.5 py-1 text-xs font-mono bg-slate-50 border border-slate-200 rounded-md text-slate-900 focus:outline-none focus:bg-white focus:border-indigo-500"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-[11px] text-slate-600 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={rangeAdditive}
+                    onChange={(e) => setRangeAdditive(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                  />
+                  Add to current selection
+                </label>
+
+                {rangeFeedback && (
+                  <p className="text-[11px] font-medium text-slate-600 bg-slate-50 border border-slate-200/80 rounded-md px-2 py-1">
+                    {rangeFeedback}
+                  </p>
+                )}
+
+                <button
+                  type="submit"
+                  className="w-full px-3 py-1.5 text-xs font-semibold text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors cursor-pointer"
+                >
+                  Select Range
+                </button>
+              </form>
+            )}
+          </div>
+
+          {undoLabel && onUndoLastBulk && (
+            <button
+              type="button"
+              disabled={undoBusy}
+              onClick={onUndoLastBulk}
+              title={`Undo last bulk edit: ${undoLabel}`}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-amber-800 bg-amber-50 border border-amber-200 rounded-lg hover:bg-amber-100 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              {undoBusy ? 'Undoing...' : 'Undo'}
+            </button>
           )}
         </div>
 

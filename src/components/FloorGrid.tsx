@@ -31,9 +31,13 @@ interface FloorGridProps {
   searchMatches: Set<string>;
   activeMatchKey: string | null;
   selectedCellKey: string | null;
+  selectMode: boolean;
+  selectedKeysForFloor: Set<string>;
   zoom: number;
   onZoomChange: (zoom: number) => void;
   onSelectCell: (row: number, col: number, cell: FloorCell | null) => void;
+  onToggleSelectCell: (cellKey: string) => void;
+  onDragSelectCells: (cellKeys: string[], additive: boolean) => void;
 }
 
 const BASE_CELL_W = 86;
@@ -65,6 +69,7 @@ interface GridCellProps {
   isMatch: boolean;
   isActiveMatch: boolean;
   isSelected: boolean;
+  isMultiSelected: boolean;
 }
 
 const GridCell = memo(function GridCell({
@@ -76,6 +81,7 @@ const GridCell = memo(function GridCell({
   isMatch,
   isActiveMatch,
   isSelected,
+  isMultiSelected,
 }: GridCellProps) {
   const key = cell?.key || makeCellKey(row, col);
 
@@ -275,6 +281,9 @@ const GridCell = memo(function GridCell({
             ? `PC: ${cell.pcName}`
             : 'No PC assigned',
         cell.zone ? `Zone: ${cell.zone}` : '',
+        cell.assets.headset.serial || cell.headsetModel
+          ? `Headset: ${cell.assets.headset.serial || 'No S/N'}${cell.headsetModel ? ` (${cell.headsetModel})` : ''}`
+          : '',
         isNonWorkstation
           ? filled > 0
             ? `Assets: ${filled}/6 logged`
@@ -288,12 +297,23 @@ const GridCell = memo(function GridCell({
       className={[
         'relative w-full h-full px-1 py-0.5 border rounded-[3px] flex flex-col items-center justify-center text-center transition-colors cursor-pointer overflow-hidden',
         customHex ? `${statusBorderClass} hover:brightness-95` : statusClasses,
-        isDimmed ? 'opacity-20 grayscale' : 'opacity-100',
-        isSelected ? 'ring-2 ring-slate-900 z-20' : '',
-        isMatch && !isActiveMatch ? 'ring-2 ring-blue-500 z-10' : '',
+        isDimmed && !isMultiSelected ? 'opacity-20 grayscale' : 'opacity-100',
+        isSelected && !isMultiSelected ? 'ring-2 ring-slate-900 z-20' : '',
+        isMultiSelected ? 'ring-2 ring-indigo-600 ring-offset-[1px] z-30 shadow-xs' : '',
+        isMatch && !isActiveMatch && !isMultiSelected ? 'ring-2 ring-blue-500 z-10' : '',
         isActiveMatch ? 'search-active-cell ring-2 ring-blue-600' : '',
       ].join(' ')}
     >
+      {/* Multi-select indicator badge (bottom-left to avoid Support S & status dot) */}
+      {isMultiSelected && (
+        <span
+          aria-hidden="true"
+          className="absolute bottom-[2px] left-[2px] w-3 h-3 rounded-[2px] bg-indigo-600 text-white flex items-center justify-center shadow-xs"
+        >
+          <Check className="w-2 h-2 stroke-[3.2]" />
+        </span>
+      )}
+
       {/* Subtle top-left badge distinguishing Support stations from Agent workstations */}
       {isSupport && (
         <span
@@ -352,13 +372,23 @@ export function FloorGrid({
   searchMatches,
   activeMatchKey,
   selectedCellKey,
+  selectMode,
+  selectedKeysForFloor,
   zoom,
   onZoomChange,
   onSelectCell,
+  onToggleSelectCell,
+  onDragSelectCells,
 }: FloorGridProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 16, y: 16 });
   const [isDragging, setIsDragging] = useState(false);
+  const [dragBox, setDragBox] = useState<{
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   // Refs for gesture math without causing unnecessary re-renders
   const panRef = useRef(pan);
@@ -376,6 +406,8 @@ export function FloorGrid({
     maxTravel: number;
     targetCell: { row: number; col: number; key: string } | null;
     wasPinch: boolean;
+    shiftKey: boolean;
+    isBoxSelecting: boolean;
   } | null>(null);
   const pinchStartRef = useRef<{
     distance: number;
@@ -528,11 +560,15 @@ export function FloorGrid({
         maxTravel: 0,
         targetCell: findCellFromEventTarget(e.target),
         wasPinch: false,
+        shiftKey: e.shiftKey,
+        isBoxSelecting: selectMode,
       };
       pinchStartRef.current = null;
       setIsDragging(false);
+      setDragBox(null);
     } else if (pointersRef.current.size === 2) {
-      // Begin two-finger pinch-to-zoom
+      // Begin two-finger pinch-to-zoom (cancels any active drag box)
+      setDragBox(null);
       const pts = Array.from(pointersRef.current.values());
       const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
       const rect = el.getBoundingClientRect();
@@ -546,6 +582,7 @@ export function FloorGrid({
       };
       if (gestureStartRef.current) {
         gestureStartRef.current.wasPinch = true;
+        gestureStartRef.current.isBoxSelecting = false;
       }
       setIsDragging(true);
     }
@@ -584,6 +621,24 @@ export function FloorGrid({
       const dy = e.clientY - g.startY;
       const travel = Math.hypot(dx, dy);
       if (travel > g.maxTravel) g.maxTravel = travel;
+
+      if (g.isBoxSelecting) {
+        if (g.maxTravel >= TAP_THRESHOLD_PX) {
+          const rect = el.getBoundingClientRect();
+          const x1 = g.startX - rect.left;
+          const y1 = g.startY - rect.top;
+          const x2 = e.clientX - rect.left;
+          const y2 = e.clientY - rect.top;
+          setDragBox({
+            left: Math.min(x1, x2),
+            top: Math.min(y1, y2),
+            width: Math.abs(x2 - x1),
+            height: Math.abs(y2 - y1),
+          });
+        }
+        return;
+      }
+
       if (g.maxTravel >= TAP_THRESHOLD_PX) {
         setIsDragging(true);
       }
@@ -614,12 +669,44 @@ export function FloorGrid({
     if (wasSingle && gestureStartRef.current) {
       const g = gestureStartRef.current;
       const isTap = !g.wasPinch && g.maxTravel < TAP_THRESHOLD_PX;
-      if (isTap && g.targetCell && e.type === 'pointerup') {
+
+      if (g.isBoxSelecting && !g.wasPinch && !isTap && e.type === 'pointerup' && el) {
+        const rect = el.getBoundingClientRect();
+        const boxLeft = Math.min(g.startX, e.clientX) - rect.left;
+        const boxRight = Math.max(g.startX, e.clientX) - rect.left;
+        const boxTop = Math.min(g.startY, e.clientY) - rect.top;
+        const boxBottom = Math.max(g.startY, e.clientY) - rect.top;
+
+        const z = zoomRef.current;
+        const p = panRef.current;
+        const matchedKeys: string[] = [];
+
+        floor.cells.forEach((cell) => {
+          if (cell.kind !== 'workstation') return;
+          const left = p.x + (HEADER_W + cell.col * cellW) * z;
+          const right = left + cellW * z;
+          const top = p.y + (HEADER_H + cell.row * cellH) * z;
+          const bottom = top + cellH * z;
+          if (right >= boxLeft && left <= boxRight && bottom >= boxTop && top <= boxBottom) {
+            matchedKeys.push(cell.key);
+          }
+        });
+
+        onDragSelectCells(matchedKeys, g.shiftKey || e.shiftKey);
+      } else if (isTap && g.targetCell && e.type === 'pointerup') {
         const cell = floor.cells.get(g.targetCell.key) || null;
-        onSelectCell(g.targetCell.row, g.targetCell.col, cell);
+        const wantsMultiToggle =
+          (selectMode || g.shiftKey || e.shiftKey) && cell?.kind === 'workstation';
+        if (wantsMultiToggle && cell) {
+          onToggleSelectCell(cell.key);
+        } else if (!selectMode) {
+          onSelectCell(g.targetCell.row, g.targetCell.col, cell);
+        }
       }
+
       gestureStartRef.current = null;
       setIsDragging(false);
+      setDragBox(null);
     } else if (pointersRef.current.size === 1) {
       // Transition cleanly from pinch back to single-finger pan
       const [remId, remPt] = Array.from(pointersRef.current.entries())[0];
@@ -632,7 +719,10 @@ export function FloorGrid({
         maxTravel: TAP_THRESHOLD_PX + 1, // never trigger tap right after pinch
         targetCell: null,
         wasPinch: true,
+        shiftKey: false,
+        isBoxSelecting: false,
       };
+      setDragBox(null);
     }
   };
 
@@ -644,7 +734,11 @@ export function FloorGrid({
       onPointerUp={handlePointerEnd}
       onPointerCancel={handlePointerEnd}
       className={`relative flex-1 min-h-0 bg-slate-100/70 overflow-hidden touch-none select-none ${
-        isDragging ? 'cursor-grabbing' : 'cursor-grab'
+        selectMode
+          ? 'cursor-crosshair'
+          : isDragging
+            ? 'cursor-grabbing'
+            : 'cursor-grab'
       }`}
     >
       {/* Transformed GPU-composited floor plan canvas */}
@@ -740,6 +834,7 @@ export function FloorGrid({
                     isMatch={isMatch}
                     isActiveMatch={activeMatchKey === key}
                     isSelected={selectedCellKey === key}
+                    isMultiSelected={selectedKeysForFloor.has(key)}
                   />
                 );
               })
@@ -747,6 +842,20 @@ export function FloorGrid({
           </div>
         </div>
       </div>
+
+      {/* Drag-box marquee selection overlay */}
+      {dragBox && (
+        <div
+          aria-hidden="true"
+          style={{
+            left: dragBox.left,
+            top: dragBox.top,
+            width: dragBox.width,
+            height: dragBox.height,
+          }}
+          className="absolute pointer-events-none border-2 border-indigo-500 bg-indigo-500/15 rounded-[2px] z-40"
+        />
+      )}
 
       {/* Floating zoom controls */}
       <div

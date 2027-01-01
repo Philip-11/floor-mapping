@@ -79,6 +79,8 @@ export const PRESET_CELL_COLORS: { hex: string; label: string }[] = [
   { hex: '#CBD5E1', label: 'Slate' },
 ];
 
+export const PRESET_HEADSET_MODELS: string[] = ['NC', 'Engage', 'USB'];
+
 export function normalizeHexColor(val: unknown): string | undefined {
   if (typeof val !== 'string') return undefined;
   const trimmed = val.trim();
@@ -144,6 +146,7 @@ export interface WorkstationEditRecord {
   pcName: string;
   stationType: StationType;
   customColor?: string;
+  headsetModel?: string;
   zone: string;
   notes: string;
   assets: AssetRecord;
@@ -160,6 +163,7 @@ export interface FloorCell {
   pcName: string;
   stationType: StationType;
   customColor?: string;
+  headsetModel?: string;
   zone: string;
   notes: string;
   assets: AssetRecord;
@@ -220,6 +224,7 @@ export const VALIDATION_LIMITS = {
   portNumberMaxLength: 64,
   pcNameMaxLength: 80,
   customColorMaxLength: 7,
+  headsetModelMaxLength: 80,
   zoneMaxLength: 80,
   notesMaxLength: 500,
   assetFieldMaxLength: 80,
@@ -279,4 +284,58 @@ export function sanitizeId(input: string, maxLen: number = VALIDATION_LIMITS.flo
 
 export function clampString(val: string, maxLen: number): string {
   return (val || '').trim().slice(0, maxLen);
+}
+
+// --- Multi-Select Bulk Edit & Undo Types ---
+
+export type BulkEditableField =
+  | 'stationType'
+  | 'customColor'
+  | 'zone'
+  | 'headsetModel'
+  | 'notes';
+
+/**
+ * Partial patch payload containing ONLY explicitly enabled fields.
+ * Missing/cleared values are normalized to `null` (never `undefined`)
+ * so Undo snapshots stay explicit and Firestore never receives `undefined`.
+ */
+export interface BulkCellPatch {
+  stationType?: StationType;
+  customColor?: string | null;
+  zone?: string | null;
+  headsetModel?: string | null;
+  notes?: string | null;
+}
+
+export interface BulkUndoFloorSnapshot {
+  floorId: string;
+  floorName: string;
+  offset: AlignmentOffset;
+  rowCount: number;
+  colCount: number;
+  previousCellsById: Record<string, BulkCellPatch>;
+}
+
+export interface BulkUndoSnapshot {
+  description: string;
+  totalCount: number;
+  floorCount: number;
+  patchedFields: BulkEditableField[];
+  floors: BulkUndoFloorSnapshot[];
+}
+
+export const SELECTION_SEP = '::';
+
+export function makeSelectionId(floorId: string, cellKey: string): string {
+  return `${floorId}${SELECTION_SEP}${cellKey}`;
+}
+
+export function parseSelectionId(id: string): { floorId: string; cellKey: string } {
+  const idx = id.indexOf(SELECTION_SEP);
+  if (idx === -1) return { floorId: '', cellKey: id };
+  return {
+    floorId: id.slice(0, idx),
+    cellKey: id.slice(idx + SELECTION_SEP.length),
+  };
 }

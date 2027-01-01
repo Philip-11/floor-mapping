@@ -182,6 +182,7 @@
         "monitor2Serial": { "type": "string", "maxLength": 80 },
         "monitor2Tag": { "type": "string", "maxLength": 80 },
         "headsetSerial": { "type": "string", "maxLength": 80 },
+        "headsetModel": { "type": "string", "maxLength": 80 },
         "headsetTag": { "type": "string", "maxLength": 80 },
         "mouseSerial": { "type": "string", "maxLength": 80 },
         "mouseTag": { "type": "string", "maxLength": 80 },
@@ -195,7 +196,7 @@
         "cpuSerial", "cpuTag",
         "monitor1Serial", "monitor1Tag",
         "monitor2Serial", "monitor2Tag",
-        "headsetSerial", "headsetTag",
+        "headsetSerial", "headsetModel", "headsetTag",
         "mouseSerial", "mouseTag",
         "keyboardSerial", "keyboardTag",
         "updatedAt"
